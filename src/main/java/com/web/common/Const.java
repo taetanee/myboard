@@ -2,9 +2,6 @@ package com.web.common;
 
 public class Const {
 
-	public static final String NX = "62";
-	public static final String NY = "125";
-
 	public static final int BAD_REQUEST = 400;
 	public static final String BAD_REQUEST_MSG = "Bad Request";
 

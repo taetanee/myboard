@@ -1,6 +1,5 @@
 package com.web.service;
 
-import com.web.common.util.CommonUtil;
 import com.web.mapper.CommonMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,17 +12,7 @@ import java.util.HashMap;
 public class CommonService {
 
     @Autowired
-    private CommonUtil commonUtil;
-
-    @Autowired
     private CommonMapper commonMapper;
-
-
-    public HashMap<String,Object> getUuid(){
-        HashMap<String,Object> result = new HashMap<>();
-        result.put("result",commonUtil.getUUID());
-        return result;
-    }
 
 
     public HashMap<String,String> checkHealth() {

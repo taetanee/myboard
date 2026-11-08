@@ -4,9 +4,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 @Component
@@ -21,33 +18,6 @@ public class CommonUtil {
         } else {
             return true;
         }
-    }
-
-    public String NVL(String targetObject, String nullObject){
-        String result = "";
-        if(this.isEmptyOrNull(targetObject)){
-            result = nullObject;
-        } else {
-            result = targetObject;
-        }
-        return result;
-    }
-
-    public static String formatNow(String pattern) {
-        if (pattern == null || pattern.isEmpty()) {
-            pattern = "yyyy-MM-dd HH:mm:ss"; // 기본값
-        }
-        return new SimpleDateFormat(pattern).format(new Date());
-    }
-
-    public String getUUID(){
-        final int length = 8;
-        return this.getUUID(length);
-    }
-
-    public String getUUID(int length){
-        UUID result = UUID.randomUUID();
-        return result.toString().substring(0, length);
     }
 
     public String getCache(String key) {
