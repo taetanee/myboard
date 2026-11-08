@@ -1,7 +1,6 @@
 package com.web.service;
 
 import com.web.common.util.CommonUtil;
-import com.web.dto.CovidDTO;
 import com.web.mapper.CommonMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,12 +25,6 @@ public class CommonService {
         return result;
     }
 
-
-    public CovidDTO junitTest(){
-        CovidDTO result = new CovidDTO();
-        result.setUpdateDt("A");
-        return result;
-    }
 
     public HashMap<String,String> checkHealth() {
         return commonMapper.checkHealth();

@@ -48,14 +48,6 @@ dependencies {
     developmentOnly 'org.springframework.boot:spring-boot-devtools'
     //[종료] devtools for hotswap
 
-    //[시작] json
-    implementation 'org.json:json:20171018'
-    //[종료] json
-
-    //[시작] mongo
-    implementation group: 'org.springframework.boot', name: 'spring-boot-starter-data-mongodb', version: '2.5.10'
-    //[종료] mongo
-
     //[시작] junit
     testImplementation 'org.junit.jupiter:junit-jupiter-api:5.5.2'
     testImplementation 'org.junit.jupiter:junit-jupiter-params:5.5.2'
@@ -83,18 +75,6 @@ dependencies {
     //[시작] redis
     implementation group: 'org.springframework.boot', name: 'spring-boot-starter-data-redis', version: '2.7.10'
     //[종료] redis
-
-    //[시작] gson (for string to json)
-    implementation 'com.google.code.gson:gson:2.8.9'
-    //[종료] gson (for string to json)
-
-    //[시작] jsoup
-    implementation 'org.jsoup:jsoup:1.17.2'
-    //[종료] jsoup
-
-    //[시작] websocket
-    implementation 'org.springframework.boot:spring-boot-starter-websocket'
-    //[종료] websocket
 
 }
 
