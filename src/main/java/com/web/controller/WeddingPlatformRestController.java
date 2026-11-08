@@ -89,6 +89,14 @@ public class WeddingPlatformRestController {
 		return ResponseEntity.ok(response);
 	}
 
+	// ───────────────────────── 공유 미리보기 ─────────────────────────
+
+	// nginx 가 /invite/{slug}, /dol/{slug} 를 여기로 보내면 고객별 메타 태그를 넣은 index.html 을 준다
+	@GetMapping(value = "/share", produces = "text/html;charset=UTF-8")
+	public ResponseEntity<String> share(@RequestParam String slug) {
+		return ResponseEntity.ok(weddingPlatformService.buildShareHtml(slug));
+	}
+
 	// ───────────────────────── 식전영상 ─────────────────────────
 
 	@PutMapping("/video")

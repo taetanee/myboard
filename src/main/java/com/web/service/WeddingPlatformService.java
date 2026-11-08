@@ -15,8 +15,17 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.util.HtmlUtils;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.LocalDateTime;
+import java.util.regex.Matcher;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +52,10 @@ public class WeddingPlatformService {
 	@Value("${wedding.admin-key:}")
 	private String configuredAdminKey;
 
+	// 공유 미리보기에 쓸 프론트 index.html 주소
+	@Value("${wedding.index-html-url:http://localhost:3000/}")
+	private String indexHtmlUrl;
+
 	private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
 
 	private static final String UPLOAD_DIR = "C:/uploads/wedding/";
@@ -50,6 +63,13 @@ public class WeddingPlatformService {
 	private static final long SESSION_TTL_SECONDS = TimeUnit.DAYS.toSeconds(30);
 
 	private static final String SESSION_KEY_PREFIX = "wedding:session:";
+
+	// 헷갈리는 글자(0/o, 1/l/i)는 뺀 소문자+숫자
+	private static final String SLUG_CHARS = "abcdefghjkmnpqrstuvwxyz23456789";
+
+	private static final int SLUG_LENGTH = 10;
+
+	private final SecureRandom secureRandom = new SecureRandom();
 
 	// ───────────────────────── 인증 ─────────────────────────
 
@@ -143,6 +163,126 @@ public class WeddingPlatformService {
 		Map<String, Object> result = parseJsonOrEmpty(customer.getInviteJson());
 		result.put("slug", customer.getSlug());
 		return result;
+	}
+
+	// ───────────────────────── 공유 미리보기 (메타 태그) ─────────────────────────
+
+	/**
+	 * 카카오톡 등 링크 미리보기는 JS를 실행하지 않으므로,
+	 * 프론트 index.html 을 받아 고객별 제목/설명/대표사진 메타 태그를 넣어서 돌려준다.
+	 * nginx 가 /invite/{slug}, /dol/{slug} 요청을 이쪽으로 보낸다.
+	 */
+	public String buildShareHtml(String slug) {
+		String template = fetchIndexHtml();
+		try {
+			WeddingCustomerDTO customer = weddingCustomerMapper.findBySlug(slug);
+			if (customer == null || !"ACTIVE".equals(customer.getStatus())) {
+				return template;
+			}
+			Map<String, Object> invite = parseJsonOrEmpty(customer.getInviteJson());
+			boolean dol = "dol".equals(invite.get("eventType"));
+
+			String title;
+			String date;
+			if (dol) {
+				String baby = firstNonEmpty(str(invite, "babyShort"), str(invite, "babyName"));
+				title = baby.isEmpty() ? "첫 번째 생일에 초대합니다" : baby + "의 첫 번째 생일에 초대합니다";
+				date = formatShareDate(str(invite, "eventDate"));
+			} else {
+				String groom = str(invite, "groomShort");
+				String bride = str(invite, "brideShort");
+				title = groom.isEmpty() || bride.isEmpty() ? "결혼식에 초대합니다" : groom + " ♥ " + bride + " 결혼식에 초대합니다";
+				date = formatShareDate(str(invite, "weddingDate"));
+			}
+			String venue = (str(invite, "venueName") + " " + str(invite, "venueHall")).trim();
+			String description = String.join(" · ", nonEmpty(date, venue));
+			if (description.isEmpty()) {
+				description = dol ? "돌잔치 초대장" : "모바일 청첩장";
+			}
+
+			String image = null;
+			Object gallery = invite.get("gallery");
+			if (gallery instanceof List && !((List<?>) gallery).isEmpty()) {
+				image = String.valueOf(((List<?>) gallery).get(0));
+			}
+			return injectMeta(template, title, description, image);
+		} catch (Exception e) {
+			log.warn("share html meta failed: slug={}", slug, e);
+			return template;
+		}
+	}
+
+	private String fetchIndexHtml() {
+		try {
+			HttpURLConnection conn = (HttpURLConnection) new URL(indexHtmlUrl).openConnection();
+			conn.setConnectTimeout(3000);
+			conn.setReadTimeout(5000);
+			try (InputStream in = conn.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+				byte[] buf = new byte[8192];
+				int n;
+				while ((n = in.read(buf)) > 0) {
+					out.write(buf, 0, n);
+				}
+				return new String(out.toByteArray(), StandardCharsets.UTF_8);
+			}
+		} catch (Exception e) {
+			log.warn("index.html fetch failed: {}", indexHtmlUrl, e);
+			// 프론트 서버를 못 읽으면 최소한 앱으로 넘어가는 빈 페이지라도 돌려준다
+			return "<!doctype html><html><head><meta charset=\"utf-8\"/></head><body><script>location.replace('/');</script></body></html>";
+		}
+	}
+
+	private String injectMeta(String html, String title, String description, String image) {
+		StringBuilder tags = new StringBuilder()
+				.append("<title>").append(HtmlUtils.htmlEscape(title)).append("</title>")
+				.append("<meta name=\"description\" content=\"").append(HtmlUtils.htmlEscape(description)).append("\"/>")
+				.append("<meta property=\"og:title\" content=\"").append(HtmlUtils.htmlEscape(title)).append("\"/>")
+				.append("<meta property=\"og:description\" content=\"").append(HtmlUtils.htmlEscape(description)).append("\"/>");
+		String result = html
+				.replaceAll("(?is)<title>.*?</title>", "")
+				.replaceAll("(?i)<meta\\s+name=\"description\"[^>]*>", "")
+				.replaceAll("(?i)<meta\\s+property=\"og:(title|description)\"[^>]*>", "");
+		if (image != null && !image.isEmpty()) {
+			tags.append("<meta property=\"og:image\" content=\"").append(HtmlUtils.htmlEscape(image)).append("\"/>");
+			result = result.replaceAll("(?i)<meta\\s+property=\"og:image\"[^>]*>", "");
+		}
+		return result.replaceFirst("(?i)</head>", Matcher.quoteReplacement(tags + "</head>"));
+	}
+
+	private String formatShareDate(String value) {
+		if (CommonUtil.isEmptyOrNull(value)) {
+			return "";
+		}
+		try {
+			LocalDateTime d = LocalDateTime.parse(value.length() > 16 ? value.substring(0, 16) : value);
+			String[] days = {"월", "화", "수", "목", "금", "토", "일"};
+			int hour = d.getHour();
+			return d.getYear() + "년 " + d.getMonthValue() + "월 " + d.getDayOfMonth() + "일 "
+					+ days[d.getDayOfWeek().getValue() - 1] + "요일 "
+					+ (hour < 12 ? "오전 " : "오후 ") + ((hour + 11) % 12 + 1) + "시"
+					+ (d.getMinute() > 0 ? " " + d.getMinute() + "분" : "");
+		} catch (Exception e) {
+			return "";
+		}
+	}
+
+	private static String str(Map<String, Object> map, String key) {
+		Object v = map.get(key);
+		return v == null ? "" : String.valueOf(v).trim();
+	}
+
+	private static String firstNonEmpty(String a, String b) {
+		return a.isEmpty() ? b : a;
+	}
+
+	private static List<String> nonEmpty(String... values) {
+		List<String> list = new ArrayList<>();
+		for (String v : values) {
+			if (!v.isEmpty()) {
+				list.add(v);
+			}
+		}
+		return list;
 	}
 
 	// ───────────────────────── 식전영상 ─────────────────────────
@@ -242,11 +382,11 @@ public class WeddingPlatformService {
 			throw new MyException(Const.DUPLICATE_LOGIN_ID_ERROR);
 		}
 
-		String requestedSlug = (String) param.get("slug");
-		String slug = CommonUtil.isEmptyOrNull(requestedSlug) ? loginId : requestedSlug;
-		if (weddingCustomerMapper.existsSlug(slug) > 0) {
-			slug = slug + "-" + commonUtil.getUUID(4);
-		}
+		// 공개 URL은 아이디로 추측할 수 없도록 난수로 만든다
+		String slug;
+		do {
+			slug = randomSlug();
+		} while (weddingCustomerMapper.existsSlug(slug) > 0);
 
 		WeddingCustomerDTO dto = new WeddingCustomerDTO();
 		dto.setLoginId(loginId);
@@ -264,6 +404,14 @@ public class WeddingPlatformService {
 		result.put("loginId", dto.getLoginId());
 		result.put("slug", dto.getSlug());
 		return result;
+	}
+
+	private String randomSlug() {
+		StringBuilder sb = new StringBuilder(SLUG_LENGTH);
+		for (int i = 0; i < SLUG_LENGTH; i++) {
+			sb.append(SLUG_CHARS.charAt(secureRandom.nextInt(SLUG_CHARS.length())));
+		}
+		return sb.toString();
 	}
 
 	public List<ProductOrderDTO> adminListOrders(String adminKey) throws Exception {

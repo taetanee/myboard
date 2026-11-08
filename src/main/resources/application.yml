@@ -11,3 +11,14 @@ api:
   data-go-kr:
     service-key: "vvSbtDzTIbQ9rNkwq8WqL9SYwjihCcEujiNogCS9sgk37RU%2B3KJIRoQ6b%2FpY452SbKenj5A3RnPdgyup1jillw%3D%3D"
 #[종료] 외부 API 키
+
+#[시작] 무한매수법 자동매매 (실제 값은 git에 올라가지 않는 application-prod.yml / application-local.yml에 작성)
+#kis:
+#  app-key: 한국투자증권 앱키
+#  app-secret: 한국투자증권 앱시크릿
+#  account-no: 계좌번호 앞 8자리
+#  account-product-code: '01'   # 계좌번호 뒤 2자리
+#  mock: false                  # true면 모의투자 서버 (LOC/MOC 주문 미지원)
+#infinite-buy:
+#  admin-key: 대시보드 접근용 관리자 키 (추측 불가능한 긴 값)
+#[종료] 무한매수법 자동매매
