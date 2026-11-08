@@ -54,7 +54,7 @@ public class WeddingPlatformService {
 	// 헷갈리는 글자(0/o, 1/l/i)는 뺀 소문자+숫자
 	private static final String SLUG_CHARS = "abcdefghjkmnpqrstuvwxyz23456789";
 
-	private static final int SLUG_LENGTH = 10;
+	private static final int SLUG_LENGTH = 6;
 
 	private final SecureRandom secureRandom = new SecureRandom();
 
