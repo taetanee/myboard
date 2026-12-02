@@ -38,6 +38,14 @@ public class MyException extends Exception {
 				return Const.FORBIDDEN_ADMIN_ERROR_MSG;
 			case Const.NOT_INVALID_PARAM_ERROR:
 				return Const.NOT_INVALID_PARAM_ERROR_MSG;
+			case Const.TOO_MANY_ATTEMPTS_ERROR:
+				return Const.TOO_MANY_ATTEMPTS_ERROR_MSG;
+			case Const.NOT_FOUND_ERROR:
+				return Const.NOT_FOUND_ERROR_MSG;
+			case Const.INVALID_INVITE_CODE_ERROR:
+				return Const.INVALID_INVITE_CODE_ERROR_MSG;
+			case Const.BOOK_FULL_ERROR:
+				return Const.BOOK_FULL_ERROR_MSG;
 		}
 		return "알수없는 에러";
 	}

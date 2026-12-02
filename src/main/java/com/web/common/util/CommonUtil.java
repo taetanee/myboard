@@ -4,6 +4,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 @Component
@@ -26,6 +27,14 @@ public class CommonUtil {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    // 캐시 키마다 잠금 하나: 캐시가 비었을 때 동시에 들어온 요청이 한꺼번에 외부 사이트로 가지 않게,
+    // 한 요청만 새로 받고 나머지는 기다렸다가 그 결과(캐시)를 쓴다. 서버가 한 대라 JVM 잠금으로 충분하다
+    private final ConcurrentHashMap<String, Object> locks = new ConcurrentHashMap<>();
+
+    public Object lockFor(String key) {
+        return locks.computeIfAbsent(key, k -> new Object());
     }
 
     public void setCache(String key, String value, long timeoutSeconds) {

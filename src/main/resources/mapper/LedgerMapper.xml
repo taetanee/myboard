@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.web.mapper.LedgerMapper">
+
+    <resultMap id="userResultMap" type="com.web.dto.ledger.LedgerUserDTO">
+        <id     column="idx"      property="idx" />
+        <result column="login_id" property="loginId" />
+        <result column="password" property="password" />
+        <result column="name"     property="name" />
+        <result column="color"    property="color" />
+        <result column="book_idx" property="bookIdx" />
+    </resultMap>
+
+    <resultMap id="entryResultMap" type="com.web.dto.ledger.LedgerEntryDTO">
+        <id     column="idx"        property="id" />
+        <result column="book_idx"   property="bookIdx" />
+        <result column="user_idx"   property="by" />
+        <result column="entry_date" property="date" />
+        <result column="amount"     property="amount" />
+        <result column="memo"       property="memo" />
+        <result column="kind"       property="kind" />
+        <result column="category"   property="cat" />
+        <result column="pay"        property="pay" />
+        <result column="note"       property="note" />
+    </resultMap>
+
+    <!-- ── 계정 ── -->
+
+    <select id="findUserByLoginId" resultMap="userResultMap">
+        SELECT idx, login_id, password, name, color, book_idx FROM ledger_user WHERE login_id = #{loginId} AND del_yn = 'N'
+    </select>
+
+    <select id="findUserByIdx" resultMap="userResultMap">
+        SELECT idx, login_id, password, name, color, book_idx FROM ledger_user WHERE idx = #{idx} AND del_yn = 'N'
+    </select>
+
+    <select id="existsLoginId" resultType="int">
+        SELECT COUNT(*) FROM ledger_user WHERE login_id = #{loginId}
+    </select>
+
+    <insert id="insertUser" parameterType="com.web.dto.ledger.LedgerUserDTO" useGeneratedKeys="true" keyProperty="idx">
+        INSERT INTO ledger_user (login_id, password, name, book_idx) VALUES (#{loginId}, #{password}, #{name}, #{bookIdx})
+    </insert>
+
+    <update id="updateUserBook">
+        UPDATE ledger_user SET book_idx = #{bookIdx} WHERE idx = #{idx}
+    </update>
+
+    <update id="updateUserColor">
+        UPDATE ledger_user SET color = #{color} WHERE idx = #{idx}
+    </update>
+
+    <update id="updateUserName">
+        UPDATE ledger_user SET name = #{name} WHERE idx = #{idx}
+    </update>
+
+    <select id="listMembers" resultType="map">
+        SELECT idx AS id, name, color FROM ledger_user WHERE book_idx = #{bookIdx} AND del_yn = 'N' ORDER BY idx
+    </select>
+
+    <!-- ── 가계부 ── -->
+
+    <insert id="insertBook" parameterType="map" useGeneratedKeys="true" keyProperty="idx">
+        INSERT INTO ledger_book (invite_code) VALUES (#{inviteCode})
+    </insert>
+
+    <select id="findBookByInviteCode" resultType="long">
+        SELECT idx FROM ledger_book WHERE invite_code = #{inviteCode}
+    </select>
+
+    <select id="findInviteCode" resultType="string">
+        SELECT invite_code FROM ledger_book WHERE idx = #{bookIdx}
+    </select>
+
+    <select id="existsInviteCode" resultType="int">
+        SELECT COUNT(*) FROM ledger_book WHERE invite_code = #{inviteCode}
+    </select>
+
+    <update id="attachOrphanEntries">
+        UPDATE ledger_entry SET book_idx = #{bookIdx} WHERE user_idx = #{userIdx} AND book_idx IS NULL
+    </update>
+
+    <!-- ── 결제수단 (사람마다) ── -->
+
+    <select id="listPays" resultType="map">
+        SELECT idx AS id, name FROM ledger_pay WHERE user_idx = #{userIdx} AND del_yn = 'N' ORDER BY idx
+    </select>
+
+    <select id="countPayName" resultType="int">
+        SELECT COUNT(*) FROM ledger_pay WHERE user_idx = #{userIdx} AND name = #{name} AND del_yn = 'N'
+    </select>
+
+    <insert id="insertPay" parameterType="map" useGeneratedKeys="true" keyProperty="idx">
+        INSERT INTO ledger_pay (user_idx, name) VALUES (#{userIdx}, #{name})
+    </insert>
+
+    <update id="deletePay">
+        UPDATE ledger_pay SET del_yn = 'Y' WHERE idx = #{id} AND user_idx = #{userIdx} AND del_yn = 'N'
+    </update>
+
+    <!-- ── 내역 ── -->
+
+    <select id="listEntries" resultMap="entryResultMap">
+        SELECT idx, book_idx, user_idx, DATE_FORMAT(entry_date, '%Y-%m-%d') AS entry_date, amount, memo, kind, category, pay, note
+        FROM ledger_entry
+        WHERE book_idx = #{bookIdx}
+          AND del_yn = 'N'
+          AND entry_date &gt;= #{from}
+          AND entry_date &lt; #{to}
+        ORDER BY entry_date, idx
+    </select>
+
+    <select id="distinctCategories" resultType="string">
+        SELECT category FROM ledger_entry WHERE book_idx = #{bookIdx} AND del_yn = 'N'
+        GROUP BY category ORDER BY COUNT(*) DESC, category
+    </select>
+
+    <select id="distinctPays" resultType="string">
+        SELECT pay FROM ledger_entry WHERE book_idx = #{bookIdx} AND del_yn = 'N' AND pay &lt;&gt; ''
+        GROUP BY pay ORDER BY COUNT(*) DESC, pay
+    </select>
+
+    <insert id="insertEntry" parameterType="com.web.dto.ledger.LedgerEntryDTO" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO ledger_entry (book_idx, user_idx, entry_date, amount, memo, kind, category, pay, note)
+        VALUES (#{bookIdx}, #{by}, #{date}, #{amount}, #{memo}, #{kind}, #{cat}, #{pay}, #{note})
+    </insert>
+
+    <!-- 같은 가계부 사람이면 누구나 고칠 수 있다. 적은 사람(user_idx)은 그대로 -->
+    <update id="updateEntry" parameterType="com.web.dto.ledger.LedgerEntryDTO">
+        UPDATE ledger_entry
+        SET entry_date = #{date}, amount = #{amount}, memo = #{memo}, kind = #{kind}, category = #{cat}, pay = #{pay}, note = #{note}
+        WHERE idx = #{id} AND book_idx = #{bookIdx} AND del_yn = 'N'
+    </update>
+
+    <update id="deleteEntry">
+        UPDATE ledger_entry SET del_yn = 'Y'
+        WHERE idx = #{id} AND book_idx = #{bookIdx} AND del_yn = 'N'
+    </update>
+</mapper>

@@ -26,4 +26,16 @@ public class Const {
 	public static final int FORBIDDEN_ADMIN_ERROR = 1006;
 	public static final String FORBIDDEN_ADMIN_ERROR_MSG = "관리자 인증이 올바르지 않습니다";
 
+	public static final int TOO_MANY_ATTEMPTS_ERROR = 1007;
+	public static final String TOO_MANY_ATTEMPTS_ERROR_MSG = "잠시 후 다시 시도해 주세요";
+
+	public static final int NOT_FOUND_ERROR = 1008;
+	public static final String NOT_FOUND_ERROR_MSG = "찾을 수 없습니다";
+
+	public static final int INVALID_INVITE_CODE_ERROR = 1009;
+	public static final String INVALID_INVITE_CODE_ERROR_MSG = "초대 코드가 올바르지 않습니다";
+
+	public static final int BOOK_FULL_ERROR = 1010;
+	public static final String BOOK_FULL_ERROR_MSG = "이 가계부는 더 들어갈 수 없습니다";
+
 }
