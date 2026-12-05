@@ -50,6 +50,13 @@ public interface LedgerMapper {
 
 	int deletePay(@Param("userIdx") Long userIdx, @Param("id") Long id);
 
+	// ── 한 달 예산: 가계부마다, 저장할 때 통째로 바꾼다 ──
+	List<Map<String, Object>> listBudget(@Param("bookIdx") Long bookIdx); // [{group, name, amount}] 순서대로
+
+	int deleteBudget(@Param("bookIdx") Long bookIdx);
+
+	int insertBudget(@Param("bookIdx") Long bookIdx, @Param("list") List<Map<String, Object>> list); // list: group, name, amount, sort
+
 	// ── 내역: 모두 book_idx 로 묶는다 (다른 가계부 내역은 못 건드림) ──
 	List<LedgerEntryDTO> listEntries(@Param("bookIdx") Long bookIdx, @Param("from") String from, @Param("to") String to);
 

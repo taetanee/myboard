@@ -254,6 +254,49 @@ public class LedgerService {
 		return ledgerMapper.listPays(user.getIdx());
 	}
 
+	// ───────────────────────── 한 달 예산 (가계부마다) ─────────────────────────
+
+	private static final int BUDGET_MAX = 200;      // 항목 수
+	private static final int BUDGET_NAME_MAX = 30;
+
+	/** { items: [{group, name, amount(원)}] } 저장한 순서대로. 아직 없으면 빈 목록 */
+	public Map<String, Object> getBudget(String token) throws Exception {
+		LedgerUserDTO user = requireAuth(token);
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("items", ledgerMapper.listBudget(user.getBookIdx()));
+		return result;
+	}
+
+	/**
+	 * 예산 저장: 받은 목록으로 통째로 바꾼다. 묶음 이름이 없거나, 항목 이름도 금액도 없는 줄은 뺀다.
+	 * 같은 가계부 사람 모두 같은 예산을 본다
+	 */
+	@Transactional
+	public Map<String, Object> saveBudget(String token, List<Map<String, Object>> list) throws Exception {
+		LedgerUserDTO user = requireAuth(token);
+		if (list == null || list.size() > BUDGET_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		List<Map<String, Object>> rows = new ArrayList<>();
+		for (Map<String, Object> p : list) {
+			if (p == null) continue;
+			String group = p.get("group") == null ? "" : String.valueOf(p.get("group")).trim();
+			String name = p.get("name") == null ? "" : String.valueOf(p.get("name")).trim();
+			String digits = p.get("amount") == null ? "" : String.valueOf(p.get("amount")).replaceAll("[^0-9]", "");
+			if (digits.length() > 15) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+			long amount = digits.isEmpty() ? 0 : Long.parseLong(digits);
+			if (group.isEmpty() || (name.isEmpty() && amount == 0)) continue;
+			if (group.length() > BUDGET_NAME_MAX || name.length() > BUDGET_NAME_MAX || amount > AMOUNT_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+			Map<String, Object> r = new HashMap<>();
+			r.put("group", group);
+			r.put("name", name);
+			r.put("amount", amount);
+			r.put("sort", rows.size());
+			rows.add(r);
+		}
+		ledgerMapper.deleteBudget(user.getBookIdx());
+		if (!rows.isEmpty()) ledgerMapper.insertBudget(user.getBookIdx(), rows);
+		return getBudget(token);
+	}
+
 	// ───────────────────────── 내역 ─────────────────────────
 
 	/** 한 달 내역 + 같이 쓰는 사람들 + 지금까지 쓴 항목 · 결제수단 (입력 버튼용, 많이 쓴 순) */

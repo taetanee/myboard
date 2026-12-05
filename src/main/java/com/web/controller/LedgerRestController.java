@@ -84,6 +84,20 @@ public class LedgerRestController {
 		return ok(ledgerService.deletePay(token, id));
 	}
 
+	// ───────────────────────── 한 달 예산 ─────────────────────────
+
+	@GetMapping("/budget")
+	public ResponseEntity<?> budget(@RequestHeader(value = "X-Auth-Token", required = false) String token) throws Exception {
+		return ok(ledgerService.getBudget(token));
+	}
+
+	// 통째로 바꾸기: [{group, name, amount(원)}]
+	@PutMapping("/budget")
+	public ResponseEntity<?> saveBudget(@RequestHeader(value = "X-Auth-Token", required = false) String token,
+										@RequestBody List<Map<String, Object>> list) throws Exception {
+		return ok(ledgerService.saveBudget(token, list));
+	}
+
 	// ───────────────────────── 내역 ─────────────────────────
 
 	// 한 달 내역: ?month=2026-11

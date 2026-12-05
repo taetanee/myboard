@@ -624,7 +624,7 @@ public class MarketService {
 	// CNN 이 막히면 마지막으로 받아둔 값을 쓰고, 그것도 없으면 null (공포탐욕지수 카드만 비운다)
 	// CNN 은 가장 잘 막히는 곳이라 따로 아껴 부른다: 성공하면 3시간 캐시, 실패하면 1시간 동안 다시 안 부르고 마지막 값 (7일 보관)
 	private static final String FEAR_GREED_CACHE_KEY = "cache:fear_greed:v1";
-	private static final String FEAR_GREED_FAIL_KEY = "cache:fear_greed:fail";
+	private static final String FEAR_GREED_FAIL_KEY = "cache:fear_greed:fail:v2"; // 키를 바꿔 배포 즉시 다시 시도
 	private static final long FEAR_GREED_SECONDS = 3 * 60 * 60;     // 점수는 하루에 몇 번 안 바뀌고 그래프는 날마다 한 점
 	private static final long FEAR_GREED_FAIL_SECONDS = 60 * 60;    // 막혔을 때 금방 다시 두드리면 더 오래 막힌다
 
@@ -644,7 +644,7 @@ public class MarketService {
 			return fg;
 		} catch (Exception e) {
 			log.warn("[market] 공포탐욕지수: {}", e.getMessage());
-			if (!e.getMessage().startsWith("최근에")) commonUtil.setCache(FEAR_GREED_FAIL_KEY, "1", FEAR_GREED_FAIL_SECONDS);
+			if (!String.valueOf(e.getMessage()).startsWith("최근에")) commonUtil.setCache(FEAR_GREED_FAIL_KEY, "1", FEAR_GREED_FAIL_SECONDS);
 			try {
 				String backup = commonUtil.getCache(FEAR_GREED_BACKUP_KEY);
 				return backup == null ? null : mapper.readValue(backup, FearGreed.class);
@@ -656,13 +656,36 @@ public class MarketService {
 
 	private FearGreed fetchCnnFearGreed() throws Exception {
 		Map<String, String> headers = new HashMap<>();
-		headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-		headers.put("Accept", "application/json");
-		headers.put("Referer", "https://www.cnn.com/markets/fear-and-greed");
+		// cnn.com 페이지에서 브라우저가 보내는 요청과 최대한 같게 (cross-site fetch)
+		headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+		headers.put("Accept", "application/json, text/plain, */*");
+		headers.put("Accept-Language", "en-US,en;q=0.9,ko;q=0.8");
+		headers.put("Referer", "https://www.cnn.com/");
 		headers.put("Origin", "https://www.cnn.com");
-		// 시작일 없이 부르면 최근 1년치만 준다. CNN 기록은 2020-08 부터라 그 전 날짜로 요청해 전부 받는다.
-		String start = "2020-01-01";
-		JsonNode json = getJson(CNN_URL + "/" + start, headers, 8000);
+		headers.put("Sec-Fetch-Site", "cross-site");
+		headers.put("Sec-Fetch-Mode", "cors");
+		headers.put("Sec-Fetch-Dest", "empty");
+		// 앞에서부터 차례로 시도: 전체 기록(2020-01-01 부터) → 1년 전부터 → 시작일 없이(최근 1년).
+		// 2026-12 에 전체 기록 요청이 HTTP 500 을 주기 시작해서, 하나가 막혀도 다음 것으로 받는다
+		String[] urls = {
+				CNN_URL + "/2020-01-01",
+				CNN_URL + "/" + java.time.LocalDate.now(ZoneOffset.UTC).minusYears(1),
+				CNN_URL,
+		};
+		JsonNode json = null;
+		Exception last = null;
+		for (String url : urls) {
+			try {
+				json = getJson(url, headers, 8000);
+				if (json.path("fear_and_greed").path("score").isNumber()) break;
+				last = new Exception("CNN 응답 형식이 바뀜 (" + url + ")");
+			} catch (Exception e) {
+				last = e;
+				log.warn("[market] 공포탐욕지수 {} 실패: {}", url, e.getMessage());
+			}
+			json = null;
+		}
+		if (json == null) throw last;
 
 		JsonNode fng = json.path("fear_and_greed");
 		if (!fng.path("score").isNumber()) throw new Exception("CNN 응답 형식이 바뀜");
@@ -673,6 +696,13 @@ public class MarketService {
 		if (fng.path("previous_close").isNumber()) fg.prevScore = (int) Math.round(fng.get("previous_close").asDouble());
 		for (JsonNode point : json.path("fear_and_greed_historical").path("data")) {
 			fg.byDate.put(toDate(point.path("x").asLong()), (int) Math.round(point.path("y").asDouble()));
+		}
+		// 최근 1년치만 받은 경우에도 그래프 기록이 줄지 않게, 전에 받아 둔 날짜를 더한다 (새로 받은 값이 우선)
+		try {
+			String backup = commonUtil.getCache(FEAR_GREED_BACKUP_KEY);
+			if (backup != null) mapper.readValue(backup, FearGreed.class).byDate.forEach(fg.byDate::putIfAbsent);
+		} catch (Exception ignore) {
+			// 백업이 깨졌으면 받은 것만
 		}
 		return fg;
 	}

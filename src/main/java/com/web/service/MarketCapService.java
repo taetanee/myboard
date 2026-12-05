@@ -645,7 +645,7 @@ public class MarketCapService {
 	/**
 	 * 주요 ETF 미니 차트: { 티커: { "1y": [...], "10y": [...] } }. 시가총액 탭과 같은 종목별 캐시를 쓴다
 	 */
-	private static final String ETF_CACHE_KEY = "cache:etf_spark:v1";        // 응답 전체 (30분)
+	private static final String ETF_CACHE_KEY = "cache:etf_spark:v2";        // 응답 전체 (30분). 종목을 바꾸면 버전을 올려 배포 즉시 반영
 	private static final String ETF_BACKUP_KEY = "cache:etf_spark:backup:v1"; // 마지막으로 다 받은 응답 (7일)
 	private static final String ETF_FAIL_KEY = "cache:etf_spark:fail";        // 일부라도 못 받으면 5분 동안 Yahoo 를 다시 부르지 않는다
 
@@ -696,7 +696,7 @@ public class MarketCapService {
 		ETF_NAVER.put("JEPQ", "JEPQ.O");
 	}
 	private static final String NAVER_WORLD_BASIC_URL = "https://api.stock.naver.com/stock/%s/basic";
-	private static final String ETF_DIV_KEY = "cache:etf_dividend:v1";            // 응답 전체 (하루: 분배율은 하루에 거의 안 바뀐다)
+	private static final String ETF_DIV_KEY = "cache:etf_dividend:v2";            // 응답 전체 (하루: 분배율은 하루에 거의 안 바뀐다)
 	private static final String ETF_DIV_BACKUP_KEY = "cache:etf_dividend:backup:v1"; // 마지막으로 다 받은 응답 (7일)
 	private static final String ETF_DIV_FAIL_KEY = "cache:etf_dividend:fail";     // 일부라도 못 받으면 30분 동안 네이버를 다시 부르지 않는다
 	private static final long ETF_DIV_SECONDS = 24 * 60 * 60;
@@ -828,6 +828,44 @@ public class MarketCapService {
 		} finally {
 			pool.shutdownNow();
 		}
+		// Yahoo 에 기록이 없는 국내 종목(예: RISE 200위클리커버드콜은 Yahoo 에 1주치뿐)은 네이버 시세로 채운다
+		for (String symbol : symbols) {
+			Map<String, Object> spark = (Map<String, Object>) bySymbol.get(symbol).get("spark");
+			if (!symbol.endsWith(".KS") || spark.containsKey(key)) continue;
+			try {
+				List<Double> points = naverSpark(symbol.substring(0, symbol.length() - 3), range, interval);
+				if (points.isEmpty()) continue;
+				// 막 상장해 값이 하나뿐이어도 넣는다: 화면은 '–' 로 보이고, ETF 응답이 '일부 실패'로 남아 계속 다시 받지 않게
+				spark.put(key, points);
+				commonUtil.setCache(SPARK_CACHE_KEY + key + ":" + symbol, mapper.writeValueAsString(points), cacheSeconds);
+			} catch (Exception e) {
+				log.warn("미니 차트를 네이버에서도 못 받음 ({} {}): {}", key, symbol, e.getMessage());
+			}
+		}
+	}
+
+	// 네이버 증권 시세 (국내 종목). timeframe: day · week · month. 응답은 [['날짜','시가','고가','저가','종가',...], ["20240308", 6253, ...], ...]
+	private static final String NAVER_CHART_URL = "https://fchart.stock.naver.com/siseJson.nhn?symbol=%s&requestType=1&startTime=%s&endTime=%s&timeframe=%s";
+	private static final java.util.regex.Pattern NAVER_CHART_ROW =
+			java.util.regex.Pattern.compile("\\[\\s*\"(\\d{8})\"\\s*,\\s*[\\d.]+\\s*,\\s*[\\d.]+\\s*,\\s*[\\d.]+\\s*,\\s*([\\d.]+)");
+
+	/** Yahoo spark 와 같은 모양: range(1y · 10y) 동안 interval(1wk · 1mo) 종가, 첫 값 = 100 */
+	private List<Double> naverSpark(String code, String range, String interval) throws Exception {
+		java.time.LocalDate end = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Seoul"));
+		java.time.LocalDate start = end.minusYears(Integer.parseInt(range.replace("y", "")));
+		java.time.format.DateTimeFormatter f = java.time.format.DateTimeFormatter.BASIC_ISO_DATE;
+		String timeframe = "1mo".equals(interval) ? "month" : "1wk".equals(interval) ? "week" : "day";
+		String body = getText(String.format(NAVER_CHART_URL, code, start.format(f), end.format(f), timeframe), Collections.emptyMap(), 8000);
+		List<Double> points = new ArrayList<>();
+		Double first = null;
+		java.util.regex.Matcher m = NAVER_CHART_ROW.matcher(body);
+		while (m.find()) {
+			double c = Double.parseDouble(m.group(2));
+			if (c <= 0) continue;
+			if (first == null) first = c;
+			points.add(sig4(c / first * 100));
+		}
+		return points;
 	}
 
 	@SuppressWarnings("unchecked")

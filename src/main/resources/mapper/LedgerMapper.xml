@@ -100,6 +100,23 @@
         UPDATE ledger_pay SET del_yn = 'Y' WHERE idx = #{id} AND user_idx = #{userIdx} AND del_yn = 'N'
     </update>
 
+    <!-- ── 한 달 예산 ── -->
+
+    <select id="listBudget" resultType="map">
+        SELECT grp AS `group`, name, amount FROM ledger_budget WHERE book_idx = #{bookIdx} ORDER BY sort, idx
+    </select>
+
+    <delete id="deleteBudget">
+        DELETE FROM ledger_budget WHERE book_idx = #{bookIdx}
+    </delete>
+
+    <insert id="insertBudget">
+        INSERT INTO ledger_budget (book_idx, grp, name, amount, sort) VALUES
+        <foreach collection="list" item="b" separator=",">
+            (#{bookIdx}, #{b.group}, #{b.name}, #{b.amount}, #{b.sort})
+        </foreach>
+    </insert>
+
     <!-- ── 내역 ── -->
 
     <select id="listEntries" resultMap="entryResultMap">
