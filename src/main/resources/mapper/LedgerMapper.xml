@@ -21,7 +21,9 @@
         <result column="amount"     property="amount" />
         <result column="memo"       property="memo" />
         <result column="kind"       property="kind" />
+        <result column="cat_group"  property="catGroup" />
         <result column="category"   property="cat" />
+        <result column="my_category" property="myCat" />
         <result column="pay"        property="pay" />
         <result column="note"       property="note" />
     </resultMap>
@@ -88,6 +90,18 @@
         SELECT idx AS id, name FROM ledger_pay WHERE user_idx = #{userIdx} AND del_yn = 'N' ORDER BY idx
     </select>
 
+    <!-- 같은 가계부 사람들의 결제수단 (owner = 그 사람). 사람별 만든 순 -->
+    <select id="listBookPays" resultType="map">
+        SELECT idx AS id, name, user_idx AS owner FROM ledger_pay
+        WHERE del_yn = 'N' AND user_idx IN (SELECT idx FROM ledger_user WHERE book_idx = #{bookIdx} AND del_yn = 'N')
+        ORDER BY user_idx, idx
+    </select>
+
+    <!-- 결제수단 주인 (같은 가계부 사람 것만, 없으면 null) -->
+    <select id="findPayOwner" resultType="java.lang.Long">
+        SELECT user_idx FROM ledger_pay WHERE idx = #{id} AND del_yn = 'N' AND user_idx IN (SELECT idx FROM ledger_user WHERE book_idx = #{bookIdx} AND del_yn = 'N')
+    </select>
+
     <select id="countPayName" resultType="int">
         SELECT COUNT(*) FROM ledger_pay WHERE user_idx = #{userIdx} AND name = #{name} AND del_yn = 'N'
     </select>
@@ -95,6 +109,44 @@
     <insert id="insertPay" parameterType="map" useGeneratedKeys="true" keyProperty="idx">
         INSERT INTO ledger_pay (user_idx, name) VALUES (#{userIdx}, #{name})
     </insert>
+
+    <!-- 분류: 공동분류(user_idx = 0) + 같은 가계부 사람마다의 개인분류(owner = 그 사람). 공동 먼저, 사람별 만든 순 -->
+    <select id="listCats" resultType="map">
+        SELECT idx AS id, name, IF(user_idx = 0, TRUE, FALSE) AS shared, user_idx AS owner FROM ledger_cat
+        WHERE book_idx = #{bookIdx} AND del_yn = 'N' AND (user_idx = 0 OR user_idx IN (SELECT idx FROM ledger_user WHERE book_idx = #{bookIdx} AND del_yn = 'N'))
+        ORDER BY (user_idx = 0) DESC, user_idx, idx
+    </select>
+
+    <select id="countCatsEver" resultType="int">
+        SELECT COUNT(*) FROM ledger_cat WHERE book_idx = #{bookIdx} AND user_idx = 0
+    </select>
+
+    <!-- owner: 0 = 공동분류, 아니면 그 사람. 같은 묶음 안에서만 이름이 겹치면 안 된다 -->
+    <select id="countCatName" resultType="int">
+        SELECT COUNT(*) FROM ledger_cat WHERE book_idx = #{bookIdx} AND user_idx = #{owner} AND name = #{name} AND del_yn = 'N'
+    </select>
+
+    <select id="findCatOwner" resultType="java.lang.Long">
+        SELECT user_idx FROM ledger_cat WHERE idx = #{id} AND book_idx = #{bookIdx} AND del_yn = 'N' AND (user_idx = 0 OR user_idx IN (SELECT idx FROM ledger_user WHERE book_idx = #{bookIdx} AND del_yn = 'N'))
+    </select>
+
+    <insert id="insertCat" parameterType="map" useGeneratedKeys="true" keyProperty="idx">
+        INSERT INTO ledger_cat (book_idx, user_idx, name) VALUES (#{bookIdx}, #{owner}, #{name})
+    </insert>
+
+    <update id="updateCat">
+        UPDATE ledger_cat SET name = #{name}
+        WHERE idx = #{id} AND book_idx = #{bookIdx} AND del_yn = 'N' AND (user_idx = 0 OR user_idx IN (SELECT idx FROM ledger_user WHERE book_idx = #{bookIdx} AND del_yn = 'N'))
+    </update>
+
+    <update id="deleteCat">
+        UPDATE ledger_cat SET del_yn = 'Y'
+        WHERE idx = #{id} AND book_idx = #{bookIdx} AND del_yn = 'N' AND (user_idx = 0 OR user_idx IN (SELECT idx FROM ledger_user WHERE book_idx = #{bookIdx} AND del_yn = 'N'))
+    </update>
+
+    <update id="updatePay">
+        UPDATE ledger_pay SET name = #{name} WHERE idx = #{id} AND user_idx = #{userIdx} AND del_yn = 'N'
+    </update>
 
     <update id="deletePay">
         UPDATE ledger_pay SET del_yn = 'Y' WHERE idx = #{id} AND user_idx = #{userIdx} AND del_yn = 'N'
@@ -120,7 +172,7 @@
     <!-- ── 내역 ── -->
 
     <select id="listEntries" resultMap="entryResultMap">
-        SELECT idx, book_idx, user_idx, DATE_FORMAT(entry_date, '%Y-%m-%d') AS entry_date, amount, memo, kind, category, pay, note
+        SELECT idx, book_idx, user_idx, DATE_FORMAT(entry_date, '%Y-%m-%d') AS entry_date, amount, memo, kind, cat_group, category, my_category, pay, note
         FROM ledger_entry
         WHERE book_idx = #{bookIdx}
           AND del_yn = 'N'
@@ -140,14 +192,14 @@
     </select>
 
     <insert id="insertEntry" parameterType="com.web.dto.ledger.LedgerEntryDTO" useGeneratedKeys="true" keyProperty="id">
-        INSERT INTO ledger_entry (book_idx, user_idx, entry_date, amount, memo, kind, category, pay, note)
-        VALUES (#{bookIdx}, #{by}, #{date}, #{amount}, #{memo}, #{kind}, #{cat}, #{pay}, #{note})
+        INSERT INTO ledger_entry (book_idx, user_idx, entry_date, amount, memo, kind, cat_group, category, my_category, pay, note)
+        VALUES (#{bookIdx}, #{by}, #{date}, #{amount}, #{memo}, #{kind}, #{catGroup}, #{cat}, #{myCat}, #{pay}, #{note})
     </insert>
 
     <!-- 같은 가계부 사람이면 누구나 고칠 수 있다. 적은 사람(user_idx)은 그대로 -->
     <update id="updateEntry" parameterType="com.web.dto.ledger.LedgerEntryDTO">
         UPDATE ledger_entry
-        SET entry_date = #{date}, amount = #{amount}, memo = #{memo}, kind = #{kind}, category = #{cat}, pay = #{pay}, note = #{note}
+        SET entry_date = #{date}, amount = #{amount}, memo = #{memo}, kind = #{kind}, cat_group = #{catGroup}, category = #{cat}, my_category = #{myCat}, pay = #{pay}, note = #{note}
         WHERE idx = #{id} AND book_idx = #{bookIdx} AND del_yn = 'N'
     </update>
 

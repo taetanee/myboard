@@ -71,11 +71,44 @@ public class LedgerRestController {
 		return ok(ledgerService.updateColor(token, (String) param.get("color")));
 	}
 
-	// 내 결제수단 (사람마다 따로)
+	// 결제수단 (사람마다 따로, 같은 가계부 사람이면 서로 고칠 수 있다). 모두 같은 가계부 사람들의 결제수단 전체 [{id, name, owner}] 를 돌려준다
+	// 추가는 owner(같은 가계부 사람 id)를 주면 그 사람 목록에, 없으면 내 목록에
 	@PostMapping("/pays")
 	public ResponseEntity<?> addPay(@RequestHeader(value = "X-Auth-Token", required = false) String token,
 									@RequestBody Map<String, Object> param) throws Exception {
-		return ok(ledgerService.addPay(token, (String) param.get("name")));
+		Object owner = param.get("owner");
+		return ok(ledgerService.addPay(token, (String) param.get("name"),
+				owner instanceof Number ? Long.valueOf(((Number) owner).longValue()) : null));
+	}
+
+	// 분류: 공동분류(가계부마다) + 개인분류(사람마다). 모두 공동분류 + 같은 가계부 사람들의 개인분류 전체 [{id, name, shared, owner}] 를 돌려준다
+	// 개인분류 추가는 owner(같은 가계부 사람 id)를 주면 그 사람 목록에, 없으면 내 목록에
+	@PostMapping("/cats")
+	public ResponseEntity<?> addCat(@RequestHeader(value = "X-Auth-Token", required = false) String token,
+									@RequestBody Map<String, Object> param) throws Exception {
+		Object owner = param.get("owner");
+		return ok(ledgerService.addCat(token, (String) param.get("name"), Boolean.TRUE.equals(param.get("shared")),
+				owner instanceof Number ? Long.valueOf(((Number) owner).longValue()) : null));
+	}
+
+	@PutMapping("/cats/{id}")
+	public ResponseEntity<?> updateCat(@RequestHeader(value = "X-Auth-Token", required = false) String token,
+									   @PathVariable("id") Long id,
+									   @RequestBody Map<String, Object> param) throws Exception {
+		return ok(ledgerService.updateCat(token, id, (String) param.get("name")));
+	}
+
+	@DeleteMapping("/cats/{id}")
+	public ResponseEntity<?> deleteCat(@RequestHeader(value = "X-Auth-Token", required = false) String token,
+									   @PathVariable("id") Long id) throws Exception {
+		return ok(ledgerService.deleteCat(token, id));
+	}
+
+	@PutMapping("/pays/{id}")
+	public ResponseEntity<?> updatePay(@RequestHeader(value = "X-Auth-Token", required = false) String token,
+									   @PathVariable("id") Long id,
+									   @RequestBody Map<String, Object> param) throws Exception {
+		return ok(ledgerService.updatePay(token, id, (String) param.get("name")));
 	}
 
 	@DeleteMapping("/pays/{id}")

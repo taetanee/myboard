@@ -32,6 +32,14 @@ public class MarketRestController {
 		return ResponseEntity.ok(response);
 	}
 
+	// 오늘 하루(1일 차트): S&P 500 · 나스닥 5분봉, 전일 종가 대비 % (프론트 시장 심리 '현재' 탭)
+	@GetMapping("/intraday")
+	public ResponseEntity<?> intraday() throws Exception {
+		CommonResponse response = new CommonResponse();
+		response.setResult(marketService.getIntraday());
+		return ResponseEntity.ok(response);
+	}
+
 	// S&P 500 · 나스닥 연평균 수익률 · 연도별 수익률 (프론트 /market/returns 페이지)
 	@GetMapping("/returns")
 	public ResponseEntity<?> returns() throws Exception {

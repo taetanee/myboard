@@ -14,7 +14,9 @@ public class LedgerEntryDTO {
 	private Long amount;
 	private String memo;
 	private String kind;   // 구분
-	private String cat;    // 항목
+	private String catGroup; // 공동분류 묶음 = 한 달 예산의 묶음 (없으면 "")
+	private String cat;    // 공동분류 항목 = 한 달 예산의 항목 (없으면 "")
+	private String myCat;  // 개인분류 (없으면 "")
 	private String pay;    // 결제수단 (없으면 "")
 	private String note;   // 비고 (없으면 "")
 }

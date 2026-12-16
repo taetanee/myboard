@@ -18,10 +18,13 @@ import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -71,6 +74,10 @@ public class LedgerService {
 	private static final int BULK_MAX = 2000;
 	private static final int PAY_MAX = 30;      // 한 사람 결제수단 개수
 	private static final int PAY_NAME_MAX = 30;
+	private static final int CAT_MAX = 60;      // 공동분류 · 한 사람 개인분류 각각
+	private static final int CAT_NAME_MAX = 30;
+	// 가계부를 처음 열 때 공동분류로 넣는 기본 분류 (프론트 예전 기본 목록과 같다)
+	private static final List<String> BASE_CATS = Arrays.asList("쇼핑", "경조사", "술", "편의점", "외식", "기타", "교통", "주유", "통신", "식대", "병원", "카페", "택시", "운동", "월세", "여행");
 
 	// ───────────────────────── 계정 ─────────────────────────
 
@@ -171,7 +178,8 @@ public class LedgerService {
 		result.put("color", user.getColor() == null ? "" : user.getColor());
 		result.put("inviteCode", ledgerMapper.findInviteCode(user.getBookIdx()));
 		result.put("members", ledgerMapper.listMembers(user.getBookIdx()));
-		result.put("pays", ledgerMapper.listPays(user.getIdx())); // 내 결제수단 [{id, name}]
+		result.put("pays", ledgerMapper.listBookPays(user.getBookIdx())); // 같은 가계부 사람들의 결제수단 [{id, name, owner}]
+		// 분류(catList)는 내역 목록(list)에서만 준다: 처음 채우기가 동시에 두 번 돌지 않게
 		return result;
 	}
 
@@ -230,28 +238,138 @@ public class LedgerService {
 		throw new Exception("초대 코드를 만들지 못함");
 	}
 
-	// ───────────────────────── 결제수단 (사람마다) ─────────────────────────
+	// ───────────────────────── 결제수단 (사람마다, 같은 가계부 사람이면 서로 고칠 수 있다) ─────────────────────────
 
-	/** 내 결제수단 하나 더. 돌려주는 값 = 내 결제수단 전체 [{id, name}] */
-	public List<Map<String, Object>> addPay(String token, String name) throws Exception {
+	/** 결제수단 주인: 같은 가계부 사람이 아니면 없는 것으로 */
+	private Long payOwner(LedgerUserDTO user, Long id) throws MyException {
+		Long owner = id == null ? null : ledgerMapper.findPayOwner(user.getBookIdx(), id);
+		if (owner == null) throw new MyException(Const.NOT_FOUND_ERROR);
+		return owner;
+	}
+
+	/** 결제수단 하나 더: ownerReq(같은 가계부 사람)의 목록, 없으면 내 목록. 돌려주는 값 = 같은 가계부 사람들의 결제수단 전체 [{id, name, owner}] */
+	public List<Map<String, Object>> addPay(String token, String name, Long ownerReq) throws Exception {
 		LedgerUserDTO user = requireAuth(token);
 		name = name == null ? "" : name.trim();
 		if (name.isEmpty() || name.length() > PAY_NAME_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
-		if (ledgerMapper.countPayName(user.getIdx(), name) == 0) {
-			if (ledgerMapper.listPays(user.getIdx()).size() >= PAY_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		final Long owner = ownerReq == null ? user.getIdx() : ownerReq;
+		if (!owner.equals(user.getIdx())) {
+			boolean member = ledgerMapper.listMembers(user.getBookIdx()).stream()
+					.anyMatch(m -> m.get("id") instanceof Number && ((Number) m.get("id")).longValue() == owner);
+			if (!member) throw new MyException(Const.NOT_FOUND_ERROR);
+		}
+		if (ledgerMapper.countPayName(owner, name) == 0) {
+			if (ledgerMapper.listPays(owner).size() >= PAY_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
 			Map<String, Object> p = new HashMap<>();
-			p.put("userIdx", user.getIdx());
+			p.put("userIdx", owner);
 			p.put("name", name);
 			ledgerMapper.insertPay(p);
 		}
-		return ledgerMapper.listPays(user.getIdx());
+		return ledgerMapper.listBookPays(user.getBookIdx());
 	}
 
-	/** 내 결제수단 지우기 (이미 적은 내역의 결제수단 글자는 그대로 남는다) */
+	/**
+	 * 결제수단 이름 바꾸기 (같은 가계부 사람 것이면 누구나). 그 사람의 다른 결제수단과 같은 이름이면 안 된다.
+	 * 이미 적은 내역의 결제수단 글자는 그대로 남는다 (지우기와 같게)
+	 */
+	public List<Map<String, Object>> updatePay(String token, Long id, String name) throws Exception {
+		LedgerUserDTO user = requireAuth(token);
+		final String newName = name == null ? "" : name.trim();
+		if (id == null || newName.isEmpty() || newName.length() > PAY_NAME_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		Long owner = payOwner(user, id);
+		boolean same = ledgerMapper.listPays(owner).stream()
+				.anyMatch(p -> id.equals(((Number) p.get("id")).longValue()) && newName.equals(p.get("name")));
+		if (!same) {
+			if (ledgerMapper.countPayName(owner, newName) > 0) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+			if (ledgerMapper.updatePay(owner, id, newName) == 0) throw new MyException(Const.NOT_FOUND_ERROR);
+		}
+		return ledgerMapper.listBookPays(user.getBookIdx());
+	}
+
+	// ───────────────────────── 분류: 공동분류(가계부마다) + 개인분류(사람마다) ─────────────────────────
+
+	/** 공동분류 + 같은 가계부 사람들의 개인분류 [{id, name, shared, owner}]. 공동분류가 한 번도 없었으면 기본 분류 + 지금까지 쓴 분류로 채운다 */
+	private List<Map<String, Object>> listCatsOf(LedgerUserDTO user) {
+		if (ledgerMapper.countCatsEver(user.getBookIdx()) == 0) {
+			Set<String> names = new LinkedHashSet<>(BASE_CATS);
+			for (String c : ledgerMapper.distinctCategories(user.getBookIdx())) {
+				if (c != null && !c.trim().isEmpty() && c.trim().length() <= CAT_NAME_MAX) names.add(c.trim());
+			}
+			int n = 0;
+			for (String name : names) {
+				if (n++ >= CAT_MAX) break;
+				Map<String, Object> p = new HashMap<>();
+				p.put("bookIdx", user.getBookIdx());
+				p.put("owner", 0L);
+				p.put("name", name);
+				ledgerMapper.insertCat(p);
+			}
+		}
+		return ledgerMapper.listCats(user.getBookIdx(), user.getIdx());
+	}
+
+	private String catName(String name) throws MyException {
+		name = name == null ? "" : name.trim();
+		if (name.isEmpty() || name.length() > CAT_NAME_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		return name;
+	}
+
+	/** 분류 하나 더. shared = true 면 공동분류(같이 쓰는 사람 모두), 아니면 개인분류: ownerReq(같은 가계부 사람)의 목록, 없으면 내 목록.
+	 *  같은 묶음 안에서 같은 이름은 안 된다 */
+	public List<Map<String, Object>> addCat(String token, String name, boolean shared, Long ownerReq) throws Exception {
+		LedgerUserDTO user = requireAuth(token);
+		String n = catName(name);
+		final Long owner = shared ? 0L : ownerReq == null ? user.getIdx() : ownerReq;
+		if (!shared && !owner.equals(user.getIdx())) {
+			boolean member = ledgerMapper.listMembers(user.getBookIdx()).stream()
+					.anyMatch(m -> m.get("id") instanceof Number && ((Number) m.get("id")).longValue() == owner);
+			if (!member) throw new MyException(Const.NOT_FOUND_ERROR);
+		}
+		if (ledgerMapper.countCatName(user.getBookIdx(), owner, n) > 0) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		boolean full = listCatsOf(user).stream()
+				.filter(c -> c.get("owner") instanceof Number && ((Number) c.get("owner")).longValue() == owner).count() >= CAT_MAX;
+		if (full) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		Map<String, Object> p = new HashMap<>();
+		p.put("bookIdx", user.getBookIdx());
+		p.put("owner", owner);
+		p.put("name", n);
+		ledgerMapper.insertCat(p);
+		return listCatsOf(user);
+	}
+
+	private static boolean isShared(Object v) {
+		return v instanceof Boolean ? (Boolean) v : v instanceof Number && ((Number) v).intValue() != 0;
+	}
+
+	/** 분류 이름 바꾸기 (공동분류도 개인분류도 같은 가계부 사람이면 누구나). 이미 적은 내역의 분류 글자는 그대로 */
+	public List<Map<String, Object>> updateCat(String token, Long id, String name) throws Exception {
+		LedgerUserDTO user = requireAuth(token);
+		final String n = catName(name);
+		if (id == null) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		Long owner = ledgerMapper.findCatOwner(user.getBookIdx(), user.getIdx(), id);
+		if (owner == null) throw new MyException(Const.NOT_FOUND_ERROR);
+		boolean same = listCatsOf(user).stream()
+				.anyMatch(c -> id.equals(((Number) c.get("id")).longValue()) && n.equals(c.get("name")));
+		if (!same) {
+			if (ledgerMapper.countCatName(user.getBookIdx(), owner, n) > 0) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+			if (ledgerMapper.updateCat(user.getBookIdx(), user.getIdx(), id, n) == 0) throw new MyException(Const.NOT_FOUND_ERROR);
+		}
+		return listCatsOf(user);
+	}
+
+	/** 분류 지우기 (공동분류도 개인분류도 같은 가계부 사람이면 누구나). 이미 적은 내역의 분류 글자는 그대로 */
+	public List<Map<String, Object>> deleteCat(String token, Long id) throws Exception {
+		LedgerUserDTO user = requireAuth(token);
+		if (id == null || ledgerMapper.deleteCat(user.getBookIdx(), user.getIdx(), id) == 0) throw new MyException(Const.NOT_FOUND_ERROR);
+		return listCatsOf(user);
+	}
+
+	/** 결제수단 지우기 (같은 가계부 사람 것이면 누구나. 이미 적은 내역의 결제수단 글자는 그대로 남는다) */
 	public List<Map<String, Object>> deletePay(String token, Long id) throws Exception {
 		LedgerUserDTO user = requireAuth(token);
-		if (id == null || ledgerMapper.deletePay(user.getIdx(), id) == 0) throw new MyException(Const.NOT_FOUND_ERROR);
-		return ledgerMapper.listPays(user.getIdx());
+		Long owner = payOwner(user, id);
+		if (ledgerMapper.deletePay(owner, id) == 0) throw new MyException(Const.NOT_FOUND_ERROR);
+		return ledgerMapper.listBookPays(user.getBookIdx());
 	}
 
 	// ───────────────────────── 한 달 예산 (가계부마다) ─────────────────────────
@@ -314,7 +432,8 @@ public class LedgerService {
 		result.put("members", ledgerMapper.listMembers(user.getBookIdx()));
 		result.put("cats", ledgerMapper.distinctCategories(user.getBookIdx()));
 		result.put("pays", ledgerMapper.distinctPays(user.getBookIdx())); // 가계부에서 쓰인 결제수단 (거르기용)
-		result.put("myPays", ledgerMapper.listPays(user.getIdx()));      // 내 결제수단 (입력용)
+		result.put("myPays", ledgerMapper.listBookPays(user.getBookIdx())); // 같은 가계부 사람들의 결제수단 [{id, name, owner}] (입력용)
+		result.put("catList", listCatsOf(user));                         // 분류: 공동분류 + 내 개인분류 [{id, name, shared}]. 같이 쓰는 사람이 바꾼 공동분류도 달을 옮기면 보인다
 		return result;
 	}
 
@@ -378,11 +497,13 @@ public class LedgerService {
 		} catch (NumberFormatException ex) {
 			throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
 		}
-		if (a <= 0 || a > AMOUNT_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR);
+		if (a < 0 || a > AMOUNT_MAX) throw new MyException(Const.NOT_INVALID_PARAM_ERROR); // 0원도 된다
 		e.setAmount(a);
 		e.setMemo(limited(p.get("memo"), 200, false));
 		e.setKind(limited(p.get("kind"), 20, true));
-		e.setCat(limited(p.get("cat"), 30, true));
+		e.setCatGroup(limited(p.get("catGroup"), 30, false)); // 공동분류 묶음 (한 달 예산의 묶음)
+		e.setCat(limited(p.get("cat"), 30, false));            // 공동분류 항목 (한 달 예산의 항목). 없어도 된다
+		e.setMyCat(limited(p.get("myCat"), 30, false));
 		e.setPay(limited(p.get("pay"), 30, false));
 		e.setNote(limited(p.get("note"), 500, false));
 		return e;

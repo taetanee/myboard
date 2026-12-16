@@ -707,6 +707,204 @@ public class MarketService {
 		return fg;
 	}
 
+	// ───────────────────────── 오늘 하루 (1일 차트): S&P 500 · 나스닥 ─────────────────────────
+
+	private static final String INTRADAY_CACHE_KEY = "cache:market_intraday:v2";
+	private static final String INTRADAY_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=5d&interval=5m";
+	private static final int SESSION_MINUTES = 390; // 미국 정규장 9:30~16:00 (6시간 30분)
+
+	// { 키, 이름, 야후 심볼, 거래소 시간대, 장 시작, 선물 심볼, 선물 이름 }
+	private static final String[][] INTRADAY_INDEXES = {
+			{ "snp", "S&P 500", "^GSPC", "America/New_York", "09:30", "ES=F", "S&P 500" },
+			{ "nasdaq", "나스닥", "^IXIC", "America/New_York", "09:30", "NQ=F", "나스닥" },
+	};
+	// 선물: 야후는 뉴욕 시각 0시~24시를 하루로 묶고, previousClose 가 그 전날 마지막 값이다
+	private static final String FUTURES_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=5m";
+	private static final long FUTURES_LIVE_SECONDS = 30 * 60; // 야후 선물은 10분쯤 늦다. 마지막 체결이 이보다 오래되면 쉬는 중(17~18시 휴장 · 주말)
+
+	/**
+	 * 정규장이 열려 있으면 지수 5분봉, 닫혀 있으면(장 전 · 장 후 · 휴일) 선물(ES=F · NQ=F) 5분봉을 전일 대비 % 로.
+	 * points: [시작 시각(open)부터 지난 분, 전일 대비 %]. source: index | futures.
+	 * 지수든 선물이든 지금 움직이는 게 있으면 1분, 없으면 10분 캐시
+	 */
+	public Map<String, Object> getIntraday() throws Exception {
+		return loadGuarded(INTRADAY_CACHE_KEY, hit -> true, this::buildIntraday,
+				result -> Boolean.TRUE.equals(result.get("live")) ? 60 : CACHE_SECONDS);
+	}
+
+	private Map<String, Object> buildIntraday() throws Exception {
+		List<Map<String, Object>> indexes = new ArrayList<>();
+		boolean anyLive = false;
+		for (String[] ix : INTRADAY_INDEXES) {
+			Map<String, Object> m = fetchIntraday(ix);
+			indexes.add(m);
+			anyLive |= Boolean.TRUE.equals(m.get("live"));
+		}
+		// 정규장이 닫혀 있으면 선물로 바꾼다. 선물을 못 받으면 지수 마지막 거래일을 그대로 둔다
+		String source = "index";
+		if (!anyLive) {
+			try {
+				List<Map<String, Object>> futures = new ArrayList<>();
+				boolean futuresLive = false;
+				for (String[] ix : INTRADAY_INDEXES) {
+					Map<String, Object> m = fetchFutures(ix);
+					futures.add(m);
+					futuresLive |= Boolean.TRUE.equals(m.get("live"));
+				}
+				indexes = futures;
+				anyLive = futuresLive;
+				source = "futures";
+			} catch (Exception e) {
+				log.warn("[market] 선물 1일 데이터를 못 받아 지수로 보여줌: {}", e.getMessage());
+			}
+		}
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("indexes", indexes);
+		result.put("live", anyLive);
+		result.put("source", source);
+		result.put("session", sessionName(source, anyLive));
+		result.put("updatedAt", Instant.now().toString());
+		return result;
+	}
+
+	private Map<String, Object> fetchIntraday(String[] ix) throws Exception {
+		Map<String, String> headers = new HashMap<>();
+		headers.put("User-Agent", "Mozilla/5.0");
+		JsonNode r = getJson(String.format(INTRADAY_URL, ix[2].replace("^", "%5E")), headers, 8000)
+				.path("chart").path("result").path(0);
+		JsonNode ts = r.path("timestamp");
+		JsonNode closes = r.path("indicators").path("quote").path(0).path("close");
+		if (ts.size() == 0) throw new Exception(ix[2] + " 1일 데이터 없음");
+		ZoneId zone = ZoneId.of(ix[3]);
+		JsonNode meta = r.path("meta");
+
+		// 마지막 거래일만 (5일치 중 가장 늦은 날짜)
+		LocalDate day = Instant.ofEpochSecond(ts.get(ts.size() - 1).asLong()).atZone(zone).toLocalDate();
+		Instant open = ZonedDateTime.of(day, LocalTime.parse(ix[4]), zone).toInstant();
+		Instant close = open.plus(SESSION_MINUTES, ChronoUnit.MINUTES);
+		List<long[]> times = new ArrayList<>();   // 장 시작부터 지난 분
+		List<Double> values = new ArrayList<>();
+		Double prevDayLast = null;                // 전날 마지막 봉 (전일 종가가 없을 때만 쓴다)
+		for (int i = 0; i < ts.size(); i++) {
+			if (closes.path(i).isNull() || closes.path(i).isMissingNode()) continue;
+			Instant t = Instant.ofEpochSecond(ts.get(i).asLong());
+			if (t.atZone(zone).toLocalDate().isBefore(day)) { prevDayLast = closes.get(i).asDouble(); continue; }
+			times.add(new long[]{ ChronoUnit.MINUTES.between(open, t) });
+			values.add(closes.get(i).asDouble());
+		}
+
+		// 현재가(장중) 또는 종가(마감): 마지막 봉보다 늦으면 그 시각에 한 점 더 (5분봉에 종가가 빠지는 경우)
+		double price = values.get(values.size() - 1);
+		if (meta.path("regularMarketPrice").isNumber() && meta.path("regularMarketTime").isNumber()) {
+			Instant pt = Instant.ofEpochSecond(meta.get("regularMarketTime").asLong());
+			if (!pt.atZone(zone).toLocalDate().isBefore(day)) {
+				price = meta.get("regularMarketPrice").asDouble();
+				long minute = Math.min(SESSION_MINUTES, ChronoUnit.MINUTES.between(open, pt));
+				if (minute > times.get(times.size() - 1)[0]) { times.add(new long[]{ minute }); values.add(price); }
+			}
+		}
+		Double prev = meta.path("previousClose").isNumber() ? Double.valueOf(meta.get("previousClose").asDouble()) : prevDayLast;
+		if (prev == null || prev == 0) throw new Exception(ix[2] + " 전일 종가 없음");
+
+		List<Object[]> points = new ArrayList<>();
+		for (int i = 0; i < times.size(); i++) {
+			long minute = Math.max(0, Math.min(SESSION_MINUTES, times.get(i)[0]));
+			points.add(new Object[]{ minute, Math.round((values.get(i) / prev - 1) * 10000) / 100.0 });
+		}
+		Instant now = Instant.now();
+		boolean live = day.equals(now.atZone(zone).toLocalDate()) && !now.isBefore(open) && now.isBefore(close.plus(10, ChronoUnit.MINUTES));
+
+		Map<String, Object> m = new LinkedHashMap<>();
+		m.put("key", ix[0]);
+		m.put("name", ix[1]);
+		m.put("source", "index");
+		m.put("symbol", ix[2]);
+		m.put("date", day.toString());                 // 거래소 날짜
+		m.put("open", open.getEpochSecond());           // 장 시작 (초)
+		m.put("minutes", SESSION_MINUTES);
+		m.put("live", live);
+		m.put("prevClose", prev);
+		m.put("price", price);
+		m.put("changePct", Math.round((price / prev - 1) * 10000) / 100.0);
+		m.put("asOf", Instant.ofEpochSecond(meta.path("regularMarketTime").asLong(ts.get(ts.size() - 1).asLong())).toString());
+		m.put("points", points);
+		return m;
+	}
+
+	/**
+	 * 지금 미국 장 구간 (뉴욕 시각): 프리마켓 4:00~9:30 · 정규장 9:30~16:00 · 애프터마켓 16:00~20:00 · 데이마켓 20:00~4:00.
+	 * 정규장 · 선물이 모두 멈춰 있으면(주말 · 휴일) 휴장
+	 */
+	private static String sessionName(String source, boolean live) {
+		if ("index".equals(source)) return live ? "정규장" : "휴장";
+		if (!live) return "휴장";
+		LocalTime t = LocalTime.now(NEW_YORK);
+		if (t.isBefore(LocalTime.of(4, 0)) || !t.isBefore(LocalTime.of(20, 0))) return "데이마켓";
+		if (t.isBefore(LocalTime.of(9, 30))) return "프리마켓";
+		if (!t.isBefore(LocalTime.of(16, 0))) return "애프터마켓";
+		return "휴장"; // 평일 정규장 시간인데 지수가 안 움직임 = 미국 휴일
+	}
+
+	/** 선물 오늘(뉴욕 0시~24시) 5분봉을 전날 마지막 값 대비 % 로. 형식은 fetchIntraday 와 같다 */
+	private Map<String, Object> fetchFutures(String[] ix) throws Exception {
+		Map<String, String> headers = new HashMap<>();
+		headers.put("User-Agent", "Mozilla/5.0");
+		JsonNode r = getJson(String.format(FUTURES_URL, ix[5].replace("=", "%3D")), headers, 8000)
+				.path("chart").path("result").path(0);
+		JsonNode ts = r.path("timestamp");
+		JsonNode closes = r.path("indicators").path("quote").path(0).path("close");
+		JsonNode meta = r.path("meta");
+		JsonNode period = meta.path("currentTradingPeriod").path("regular");
+		if (ts.size() == 0 || !period.path("start").isNumber()) throw new Exception(ix[5] + " 1일 데이터 없음");
+		if (!meta.path("previousClose").isNumber() || meta.get("previousClose").asDouble() == 0) throw new Exception(ix[5] + " 전일 값 없음");
+
+		long open = period.get("start").asLong();
+		int minutes = (int) Math.max(1, Math.round((period.path("end").asLong(open + 86400) - open) / 60.0));
+		double prev = meta.get("previousClose").asDouble();
+
+		List<Object[]> points = new ArrayList<>();
+		long lastMinute = -1;
+		double price = 0;
+		for (int i = 0; i < ts.size(); i++) {
+			if (closes.path(i).isNull() || closes.path(i).isMissingNode()) continue;
+			long minute = (ts.get(i).asLong() - open) / 60;
+			if (minute < 0 || minute > minutes) continue;
+			price = closes.get(i).asDouble();
+			points.add(new Object[]{ minute, Math.round((price / prev - 1) * 10000) / 100.0 });
+			lastMinute = minute;
+		}
+		// 마지막 봉보다 늦은 현재가가 있으면 한 점 더
+		long priceTime = meta.path("regularMarketTime").asLong(0);
+		if (meta.path("regularMarketPrice").isNumber() && priceTime > 0) {
+			long minute = (priceTime - open) / 60;
+			if (minute >= 0 && minute <= minutes) {
+				price = meta.get("regularMarketPrice").asDouble();
+				if (minute > lastMinute) points.add(new Object[]{ minute, Math.round((price / prev - 1) * 10000) / 100.0 });
+				else if (!points.isEmpty()) points.get(points.size() - 1)[1] = Math.round((price / prev - 1) * 10000) / 100.0;
+			}
+		}
+		if (points.isEmpty()) throw new Exception(ix[5] + " 1일 데이터 없음");
+
+		long now = Instant.now().getEpochSecond();
+		boolean live = priceTime > 0 && now - priceTime < FUTURES_LIVE_SECONDS;
+
+		Map<String, Object> m = new LinkedHashMap<>();
+		m.put("key", ix[0]);
+		m.put("name", ix[6]);
+		m.put("source", "futures");
+		m.put("symbol", ix[5]);
+		m.put("date", Instant.ofEpochSecond(open).atZone(ZoneId.of(ix[3])).toLocalDate().toString());
+		m.put("open", open);
+		m.put("minutes", minutes);
+		m.put("live", live);
+		m.put("prevClose", prev);
+		m.put("price", price);
+		m.put("changePct", Math.round((price / prev - 1) * 10000) / 100.0);
+		m.put("asOf", Instant.ofEpochSecond(priceTime > 0 ? priceTime : ts.get(ts.size() - 1).asLong()).toString());
+		m.put("points", points);
+		return m;
+	}
+
 	// ───────────────────────── 공통 ─────────────────────────
 
 	private JsonNode getJson(String address, Map<String, String> headers, int timeoutMs) throws Exception {
