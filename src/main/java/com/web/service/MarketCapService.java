@@ -70,6 +70,9 @@ public class MarketCapService {
 	@Autowired
 	private CommonUtil commonUtil;
 
+	@Autowired
+	private com.web.common.util.ScrapeGuard scrapeGuard;
+
 	@SuppressWarnings("unchecked")
 	public Map<String, Object> getMarketCap(String market) throws Exception {
 		if (!"world".equals(market) && !"kospi".equals(market) && !"snp500".equals(market) && !EXCHANGES.containsKey(market)) market = "world";
@@ -555,7 +558,9 @@ public class MarketCapService {
 	}
 
 	private String postScreener(String body) throws Exception {
-		HttpURLConnection conn = (HttpURLConnection) new URL(String.format(SCREENER_URL, java.net.URLEncoder.encode(yahooCrumb, "UTF-8"))).openConnection();
+		URL url = new URL(String.format(SCREENER_URL, java.net.URLEncoder.encode(yahooCrumb, "UTF-8")));
+		scrapeGuard.before(url.getHost());
+		HttpURLConnection conn = (HttpURLConnection) url.openConnection();
 		try {
 			conn.setRequestMethod("POST");
 			conn.setDoOutput(true);
@@ -568,6 +573,7 @@ public class MarketCapService {
 				out.write(body.getBytes(StandardCharsets.UTF_8));
 			}
 			int code = conn.getResponseCode();
+			scrapeGuard.after(url.getHost(), code);
 			if (code != 200) throw new Exception("HTTP " + code + " screener");
 			try (InputStream in = conn.getInputStream()) {
 				java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
@@ -590,6 +596,7 @@ public class MarketCapService {
 
 	// fc.yahoo.com 이 주는 쿠키로 crumb 를 받는다 (fc.yahoo.com 은 404 를 주지만 쿠키는 준다)
 	private synchronized void refreshCrumb() throws Exception {
+		scrapeGuard.before("fc.yahoo.com");
 		HttpURLConnection conn = (HttpURLConnection) new URL("https://fc.yahoo.com").openConnection();
 		StringBuilder cookie = new StringBuilder();
 		try {
@@ -677,6 +684,17 @@ public class MarketCapService {
 			log.warn("ETF 미니 차트 일부를 못 받음 ({}/{}, {}초 쉼)", complete, sparks.size(), FAIL_COOLDOWN_SECONDS);
 			commonUtil.setCache(ETF_FAIL_KEY, "1", FAIL_COOLDOWN_SECONDS);
 			if (complete == 0 && backup != null) return mapper.readValue(backup, Map.class);
+			// 못 받은 종목 · 기간은 마지막으로 다 받은 응답(백업)으로 채운다: 막혀도 빈 차트가 드문드문 생기지 않게
+			if (backup != null) {
+				Map<String, Object> old = (Map<String, Object>) mapper.readValue(backup, Map.class).get("sparks");
+				if (old != null) {
+					for (Map.Entry<String, Object> e : sparks.entrySet()) {
+						Object o = old.get(e.getKey());
+						if (o instanceof Map) ((Map<String, Object>) o).forEach(((Map<String, Object>) e.getValue())::putIfAbsent);
+					}
+				}
+				json = mapper.writeValueAsString(result);
+			}
 			commonUtil.setCache(ETF_CACHE_KEY, json, FAIL_COOLDOWN_SECONDS); // 받은 만큼은 5분 동안 그대로 준다
 			return result;
 		}
@@ -902,8 +920,11 @@ public class MarketCapService {
 
 	// ───────────────────────── 공통 ─────────────────────────
 
-	private static String getText(String address, Map<String, String> headers, int timeoutMs) throws Exception {
-		HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();
+	// 모든 외부 호출은 ScrapeGuard 를 거친다: 사이트별 분당 상한, 막히면(429 · 403) 그 사이트 전체 쉬기 (Redis)
+	private String getText(String address, Map<String, String> headers, int timeoutMs) throws Exception {
+		URL url = new URL(address);
+		scrapeGuard.before(url.getHost());
+		HttpURLConnection conn = (HttpURLConnection) url.openConnection();
 		try {
 			conn.setRequestMethod("GET");
 			conn.setRequestProperty("User-Agent", UA);
@@ -911,6 +932,7 @@ public class MarketCapService {
 			conn.setConnectTimeout(timeoutMs);
 			conn.setReadTimeout(timeoutMs);
 			int code = conn.getResponseCode();
+			scrapeGuard.after(url.getHost(), code);
 			if (code != 200) throw new Exception("HTTP " + code + " " + address.replaceAll("[?].*", ""));
 			try (InputStream in = conn.getInputStream();
 				 BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {

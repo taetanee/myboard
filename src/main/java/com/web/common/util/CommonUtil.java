@@ -37,6 +37,20 @@ public class CommonUtil {
         return locks.computeIfAbsent(key, k -> new Object());
     }
 
+    /**
+     * key 를 1 올리고 올린 값을 준다. 처음 만들어질 때(1)만 seconds 뒤에 사라지게 한다 → "seconds 안에 몇 번" 세기.
+     * Redis 가 안 되면 0 (세지 못했으니 막지 않는다)
+     */
+    public long incrWithin(String key, long seconds) {
+        try {
+            Long n = redisTemplate.opsForValue().increment(key);
+            if (n != null && n == 1) redisTemplate.expire(key, seconds, TimeUnit.SECONDS);
+            return n == null ? 0 : n;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
     public void setCache(String key, String value, long timeoutSeconds) {
         try {
             if (value != null && !value.isEmpty()) {

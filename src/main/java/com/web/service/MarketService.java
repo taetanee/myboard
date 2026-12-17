@@ -25,6 +25,8 @@ import java.util.*;
  * - VIX 현재값: getVixIndex() (5분 캐시), VIX 추이 · 나스닥 · S&P 500: Yahoo Finance 일봉
  * - 공포탐욕지수: CNN Fear & Greed
  * 결과는 Redis 에 10분 캐시한다.
+ * 차단 방지: 일봉 전체 기록은 Redis 에 두고 하루 한 번만 다시 받는다(그 사이엔 최근 한 달만),
+ * 사이트별 분당 호출 상한과 막힘(429 · 403) 때 사이트 전체 쉬기도 Redis 로 지킨다 (getJson)
  */
 @Service
 @Slf4j
@@ -45,6 +47,9 @@ public class MarketService {
 
 	@Autowired
 	private CommonUtil commonUtil;
+
+	@Autowired
+	private com.web.common.util.ScrapeGuard scrapeGuard;
 
 	public Map<String, Object> getMarketSentiment() throws Exception {
 		// 가져온 뒤 미국 장이 열렸거나 닫혔으면 10분이 안 지났어도 새로 받는다
@@ -92,7 +97,8 @@ public class MarketService {
 				Map<String, Object> result = builder.build();
 				String json = mapper.writeValueAsString(result);
 				commonUtil.setCache(key, json, ttl.applyAsLong(result));
-				commonUtil.setCache(key + ":last", json, BACKUP_SECONDS);
+				// 일부만 받은 결과(partial)는 예비값으로 남기지 않는다: 막혔을 때 빈 칸 섞인 값을 며칠씩 보여주지 않게
+				if (!Boolean.TRUE.equals(result.get("partial"))) commonUtil.setCache(key + ":last", json, BACKUP_SECONDS);
 				return result;
 			} catch (Exception e) {
 				log.warn("[market] {} 를 못 받음 ({}초 쉼): {}", key, FAIL_COOLDOWN_SECONDS, e.getMessage());
@@ -214,6 +220,7 @@ public class MarketService {
 
 	private static final String RETURNS_CACHE_KEY = "cache:market_returns:v7";
 	private static final long RETURNS_CACHE_SECONDS = 60 * 60;
+	private static final long RETURNS_PARTIAL_SECONDS = 5 * 60;
 	private static final int RETURNS_CHART_YEARS = 30;      // 차트에 담을 햇수 (화면 기간: 3개월 ~ 30년)
 	private static final int RETURNS_CHART_DAILY_YEARS = 3; // 이 안쪽은 매일, 더 오래된 건 5거래일마다 하나 (응답 크기 줄이기)
 
@@ -224,8 +231,9 @@ public class MarketService {
 	 */
 	public Map<String, Object> getMarketReturns() throws Exception {
 		// 시장 심리처럼: 가져온 뒤 미국 장이 열렸거나 닫혔으면 1시간이 안 지났어도 새로 받는다
+		// 코스피 · 다우(DIA)를 못 받아 비어 있으면(partial) 1시간 내내 빈 칸으로 두지 않게 5분만 캐시하고 다시 받는다
 		return loadGuarded(RETURNS_CACHE_KEY, hit -> !staleSinceMarketEdge(hit.get("updatedAt")), this::buildReturns,
-				result -> RETURNS_CACHE_SECONDS);
+				result -> Boolean.TRUE.equals(result.get("partial")) ? RETURNS_PARTIAL_SECONDS : RETURNS_CACHE_SECONDS);
 	}
 
 	private Map<String, Object> buildReturns() throws Exception {
@@ -283,6 +291,7 @@ public class MarketService {
 		result.put("asOf", snp.dates.get(snp.dates.size() - 1));
 		result.put("yearly", yearly);
 		result.put("chart", chart);
+		result.put("partial", kospi == null || dowTr == null); // 일부 지수를 못 받음 → 짧게 캐시
 		return result;
 	}
 
@@ -567,15 +576,102 @@ public class MarketService {
 		Object[] memo = dailyMemo.get(memoKey); // { 받은 시각, Daily }
 		if (memo != null && System.currentTimeMillis() - (long) memo[0] < DAILY_MEMO_MILLIS
 				&& !staleSinceMarketEdge(Instant.ofEpochMilli((long) memo[0]).toString())) return (Daily) memo[1];
-		Daily d = fetchDailyFromYahoo(symbol, adjusted);
+		Daily d = fetchDailyIncremental(symbol, adjusted);
 		dailyMemo.put(memoKey, new Object[]{ System.currentTimeMillis(), d });
 		return d;
 	}
 
-	private Daily fetchDailyFromYahoo(String symbol, boolean adjusted) throws Exception {
+	// ── 일봉 기록을 Redis 에 두고 최근 것만 받아 이어 붙이기 ──
+	// 전체 기록(period1=0)은 종목마다 1.5MB 쯤이라 10분마다 받으면 야후에 가장 크게 티가 난다.
+	// 그래서 전체는 하루에 한 번만 받아 Redis 에 두고, 그 사이에는 최근 한 달 일봉(몇 KB)만 받아 겹치는 날부터 바꿔 끼운다.
+	// 하루에 한 번 전체를 다시 받으니 야후가 지난 값을 고쳐도 하루 안에 반영된다
+	private static final String DAILY_STORE_KEY = "cache:yahoo_daily:v1:";
+	private static final long DAILY_FULL_MILLIS = 24 * 60 * 60 * 1000L; // 전체 기록을 다시 받는 간격
+	private static final long DAILY_STORE_SECONDS = 3 * 24 * 60 * 60;   // Redis 보관 (전체 받기가 며칠 실패해도 이어 붙이기는 계속)
+	private static final String YAHOO_RECENT_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1mo&interval=1d";
+
+	// Redis 에 넣는 모양 (Jackson 이 쓰므로 public)
+	public static class StoredDaily {
+		public long fullAt;            // 전체 기록을 마지막으로 받은 시각 (ms)
+		public List<String> dates;
+		public List<Double> closes;
+	}
+
+	/**
+	 * adjusted(수정 종가)도 이어 붙인다. 수정 종가는 배당 · 분할이 나면 그 전 값 전체가 같은 비율로 다시 계산되므로,
+	 * 이어 붙이는 첫날(from)의 새 값 / 받아 둔 값 비율을 그 전 기록 전체에 곱해 맞춘다
+	 * (from 이 받아 둔 기록에 없으면 비율을 못 구하니 전체를 다시 받는다)
+	 */
+	private Daily fetchDailyIncremental(String symbol, boolean adjusted) throws Exception {
+		String key = DAILY_STORE_KEY + symbol + (adjusted ? ":adj" : "");
+		StoredDaily stored = null;
+		try {
+			String c = commonUtil.getCache(key);
+			if (c != null) stored = mapper.readValue(c, StoredDaily.class);
+		} catch (Exception e) {
+			stored = null; // 깨졌으면 전체를 새로 받는다
+		}
+		long now = System.currentTimeMillis();
+		boolean needFull = stored == null || stored.dates == null || stored.dates.isEmpty() || now - stored.fullAt > DAILY_FULL_MILLIS;
+		if (needFull) {
+			try {
+				Daily full = fetchDailyFromYahoo(YAHOO_URL, symbol, adjusted);
+				storeDaily(key, full, now);
+				return full;
+			} catch (Exception e) {
+				if (stored == null || stored.dates == null || stored.dates.isEmpty()) throw e;
+				log.warn("[market] {} 전체 일봉을 못 받아 최근 것만 이어 붙임: {}", symbol, e.getMessage());
+			}
+		}
+		Daily recent = fetchDailyFromYahoo(YAHOO_RECENT_URL, symbol, adjusted);
+		String from = recent.dates.get(0);
+		// 받아 둔 기록과 최근 한 달이 겹치지 않으면(오래 못 받았음) 이어 붙이면 구멍이 생기니 전체를 받는다
+		if (from.compareTo(stored.dates.get(stored.dates.size() - 1)) > 0) {
+			Daily full = fetchDailyFromYahoo(YAHOO_URL, symbol, adjusted);
+			storeDaily(key, full, now);
+			return full;
+		}
+		double scale = 1;
+		if (adjusted) {
+			int at = stored.dates.indexOf(from);
+			Double old = at < 0 ? null : stored.closes.get(at);
+			if (old == null || old == 0) {
+				Daily full = fetchDailyFromYahoo(YAHOO_URL, symbol, true);
+				storeDaily(key, full, now);
+				return full;
+			}
+			scale = recent.closes.get(0) / old;
+		}
+		Daily merged = new Daily();
+		for (int i = 0; i < stored.dates.size() && stored.dates.get(i).compareTo(from) < 0; i++) {
+			merged.dates.add(stored.dates.get(i));
+			merged.closes.add(stored.closes.get(i) * scale);
+		}
+		merged.dates.addAll(recent.dates);
+		merged.closes.addAll(recent.closes);
+		merged.price = recent.price;
+		merged.priceDate = recent.priceDate;
+		merged.prevClose = recent.prevClose;
+		storeDaily(key, merged, stored.fullAt);
+		return merged;
+	}
+
+	private void storeDaily(String key, Daily d, long fullAt) {
+		try {
+			StoredDaily s = new StoredDaily();
+			s.fullAt = fullAt;
+			s.dates = d.dates;
+			s.closes = d.closes;
+			commonUtil.setCache(key, mapper.writeValueAsString(s), DAILY_STORE_SECONDS);
+		} catch (Exception e) {
+			log.warn("[market] 일봉 저장 실패 {}: {}", key, e.getMessage());
+		}
+	}
+
+	private Daily fetchDailyFromYahoo(String urlFormat, String symbol, boolean adjusted) throws Exception {
 		Map<String, String> headers = new HashMap<>();
 		headers.put("User-Agent", "Mozilla/5.0");
-		JsonNode r = getJson(String.format(YAHOO_URL, symbol.replace("^", "%5E")), headers, 8000)
+		JsonNode r = getJson(String.format(urlFormat, symbol.replace("^", "%5E")), headers, 8000)
 				.path("chart").path("result").path(0);
 		if (r.isMissingNode()) throw new Exception(symbol + " 데이터 없음");
 
@@ -733,6 +829,32 @@ public class MarketService {
 	}
 
 	private Map<String, Object> buildIntraday() throws Exception {
+		// 정규장 시간(평일 9:30~16:15 뉴욕)이 아니면 지수는 어차피 멈춰 있다: 선물부터 받아 야후 호출을 절반으로 줄인다.
+		// 선물이 움직이면 그걸로 끝, 멈췄거나 못 받으면 아래 원래 흐름(지수 → 선물)으로
+		List<Map<String, Object>> prefetched = null; // 장 밖에서 먼저 받은 선물 (멈춰 있어도 아래에서 다시 받지 않게)
+		if (!sessionDateIfOpen().isPresent()) {
+			try {
+				List<Map<String, Object>> futures = new ArrayList<>();
+				boolean futuresLive = false;
+				for (String[] ix : INTRADAY_INDEXES) {
+					Map<String, Object> m = fetchFutures(ix);
+					futures.add(m);
+					futuresLive |= Boolean.TRUE.equals(m.get("live"));
+				}
+				if (futuresLive) {
+					Map<String, Object> result = new LinkedHashMap<>();
+					result.put("indexes", futures);
+					result.put("live", true);
+					result.put("source", "futures");
+					result.put("session", sessionName("futures", true));
+					result.put("updatedAt", Instant.now().toString());
+					return result;
+				}
+				prefetched = futures;
+			} catch (Exception e) {
+				log.warn("[market] 장 밖 선물 1일 데이터를 못 받아 지수부터 다시 봄: {}", e.getMessage());
+			}
+		}
 		List<Map<String, Object>> indexes = new ArrayList<>();
 		boolean anyLive = false;
 		for (String[] ix : INTRADAY_INDEXES) {
@@ -746,10 +868,14 @@ public class MarketService {
 			try {
 				List<Map<String, Object>> futures = new ArrayList<>();
 				boolean futuresLive = false;
-				for (String[] ix : INTRADAY_INDEXES) {
-					Map<String, Object> m = fetchFutures(ix);
-					futures.add(m);
-					futuresLive |= Boolean.TRUE.equals(m.get("live"));
+				if (prefetched != null) {
+					futures = prefetched;
+				} else {
+					for (String[] ix : INTRADAY_INDEXES) {
+						Map<String, Object> m = fetchFutures(ix);
+						futures.add(m);
+						futuresLive |= Boolean.TRUE.equals(m.get("live"));
+					}
 				}
 				indexes = futures;
 				anyLive = futuresLive;
@@ -907,14 +1033,20 @@ public class MarketService {
 
 	// ───────────────────────── 공통 ─────────────────────────
 
+	// 사이트별 차단 방지(분당 상한 · 막히면 사이트 전체 쉬기)는 ScrapeGuard 가 Redis 로 지킨다. 다른 서비스와 카운터를 같이 쓴다
+
 	private JsonNode getJson(String address, Map<String, String> headers, int timeoutMs) throws Exception {
-		HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();
+		URL url = new URL(address);
+		String host = url.getHost();
+		scrapeGuard.before(host);
+		HttpURLConnection conn = (HttpURLConnection) url.openConnection();
 		try {
 			conn.setRequestMethod("GET");
 			for (Map.Entry<String, String> h : headers.entrySet()) conn.setRequestProperty(h.getKey(), h.getValue());
 			conn.setConnectTimeout(timeoutMs);
 			conn.setReadTimeout(timeoutMs);
 			int code = conn.getResponseCode();
+			scrapeGuard.after(host, code);
 			if (code != 200) throw new Exception(address.contains("cnn") ? "CNN 차단됨 (HTTP " + code + ")" : "HTTP " + code);
 			try (InputStream in = conn.getInputStream()) {
 				return mapper.readTree(in);
