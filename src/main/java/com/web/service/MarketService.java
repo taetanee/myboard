@@ -959,16 +959,37 @@ public class MarketService {
 
 	/**
 	 * 지금 미국 장 구간 (뉴욕 시각): 프리마켓 4:00~9:30 · 정규장 9:30~16:00 · 애프터마켓 16:00~20:00 · 데이마켓 20:00~4:00.
-	 * 정규장 · 선물이 모두 멈춰 있으면(주말 · 휴일) 휴장
+	 * 정규장 · 선물이 모두 멈춰 있으면 왜 멈췄는지에 따라 closedName.
 	 */
 	private static String sessionName(String source, boolean live) {
-		if ("index".equals(source)) return live ? "정규장" : "휴장";
-		if (!live) return "휴장";
+		if (!live) return closedName(ZonedDateTime.now(NEW_YORK));
+		if ("index".equals(source)) return "정규장";
 		LocalTime t = LocalTime.now(NEW_YORK);
 		if (t.isBefore(LocalTime.of(4, 0)) || !t.isBefore(LocalTime.of(20, 0))) return "데이마켓";
 		if (t.isBefore(LocalTime.of(9, 30))) return "프리마켓";
 		if (!t.isBefore(LocalTime.of(16, 0))) return "애프터마켓";
-		return "휴장"; // 평일 정규장 시간인데 지수가 안 움직임 = 미국 휴일
+		return "휴장(공휴일)"; // 평일 정규장 시간인데 지수가 안 움직임 = 미국 휴일 (선물만 거래 중)
+	}
+
+	/**
+	 * 지수 · 선물이 모두 멈춘 이유 (뉴욕 시각). 선물은 일 18:00 ~ 금 17:00, 평일 17:00~18:00 은 매일 쉬는 시간.
+	 * - 금 17:00 ~ 일 18:00: 주말 휴장 (한국시간 08:00 재개). 재개 = 일 18:00 뉴욕 = 한국 월 08:00 (서머타임이면 07:00)
+	 * - 평일 16:00 ~ 18:00: 장마감
+	 * - 그 밖의 평일: 휴장(공휴일)
+	 */
+	static String closedName(ZonedDateTime ny) {
+		DayOfWeek dow = ny.getDayOfWeek();
+		LocalTime t = ny.toLocalTime();
+		boolean weekend = dow == DayOfWeek.SATURDAY
+				|| (dow == DayOfWeek.SUNDAY && t.isBefore(LocalTime.of(18, 0)))
+				|| (dow == DayOfWeek.FRIDAY && !t.isBefore(LocalTime.of(17, 0)));
+		if (weekend) {
+			ZonedDateTime reopen = ny.toLocalDate().with(java.time.temporal.TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY))
+					.atTime(18, 0).atZone(NEW_YORK).withZoneSameInstant(ZoneId.of("Asia/Seoul"));
+			return String.format("주말 휴장 (한국시간 %02d:%02d 재개)", reopen.getHour(), reopen.getMinute());
+		}
+		if (!t.isBefore(LocalTime.of(16, 0)) && t.isBefore(LocalTime.of(18, 0))) return "장마감";
+		return "휴장(공휴일)";
 	}
 
 	/** 선물 오늘(뉴욕 0시~24시) 5분봉을 전날 마지막 값 대비 % 로. 형식은 fetchIntraday 와 같다 */
