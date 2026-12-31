@@ -35,7 +35,7 @@ import java.util.*;
 public class MarketCapService {
 
 	// 응답 형식을 바꾸면 버전을 올린다
-	private static final String CACHE_KEY = "cache:market_cap:v5:";      // + market
+	private static final String CACHE_KEY = "cache:market_cap:v6:";      // + market
 	private static final String BACKUP_KEY = "cache:market_cap_last:v3:"; // + market, 순위 사이트가 막혔을 때 쓸 마지막 값
 	// 화면 탭 → Yahoo 거래소 코드 (NYQ: 뉴욕증권거래소, NMS: 나스닥 글로벌 셀렉트 · 큰 회사는 모두 여기)
 	private static final Map<String, String> EXCHANGES = new HashMap<>();
@@ -628,14 +628,15 @@ public class MarketCapService {
 
 	private static final String SPARK_URL = "https://query1.finance.yahoo.com/v7/finance/spark?symbols=%s&range=%s&interval=%s";
 	private static final int SPARK_BATCH = 20; // spark 는 한 번에 20종목까지
-	// 응답의 spark 키 → { range, interval, 종목별 캐시 초 }. 1년은 주간, 10년은 월간 (화면이 3년 · 5년은 10년치 뒤쪽을 잘라 쓴다).
+	// 응답의 spark 키 → { range, interval, 종목별 캐시 초 }. 3개월은 일별, 1년은 주간, 10년은 월간 (화면이 3년 · 5년은 10년치 뒤쪽을 잘라 쓴다).
 	// 종목별로 캐시해서 여러 탭(전 세계 · S&P 500 · 뉴욕 · 나스닥)에 같이 나오는 종목은 한 번만 받는다.
-	// 1년은 등락률 글자도 이 값으로 계산해서 1시간, 10년(월간)은 천천히 바뀌어 12시간
-	private static final String[][] SPARK_RANGES = { { "1y", "1y", "1wk", "3600" }, { "10y", "10y", "1mo", "43200" } };
+	// 3개월 · 1년은 등락률 글자도 이 값으로 계산해서 1시간, 10년(월간)은 천천히 바뀌어 12시간
+	private static final String[][] SPARK_RANGES = {
+			{ "3mo", "3mo", "1d", "3600" }, { "1y", "1y", "1wk", "3600" }, { "10y", "10y", "1mo", "43200" } };
 	private static final String SPARK_CACHE_KEY = "cache:spark:v1:"; // + 키 + ":" + 티커
 
 	/**
-	 * 종목마다 spark: { "1y": 주간 종가, "10y": 월간 종가 }. 첫 값 = 100 으로 맞춘 비율 (유효숫자 4자리).
+	 * 종목마다 spark: { "3mo": 일별 종가, "1y": 주간 종가, "10y": 월간 종가 }. 첫 값 = 100 으로 맞춘 비율 (유효숫자 4자리).
 	 * 통화가 달라도 모양만 그리면 되니 비율로 보낸다. 상장한 지 얼마 안 된 종목은 그 기간만. 못 받으면 그 키가 없다
 	 */
 	private void attachSparks(List<Map<String, Object>> rows) {
@@ -650,9 +651,9 @@ public class MarketCapService {
 			"0273T0.KS", "475720.KS", "438100.KS");
 
 	/**
-	 * 주요 ETF 미니 차트: { 티커: { "1y": [...], "10y": [...] } }. 시가총액 탭과 같은 종목별 캐시를 쓴다
+	 * 주요 ETF 미니 차트: { 티커: { "3mo": [...], "1y": [...], "10y": [...] } }. 시가총액 탭과 같은 종목별 캐시를 쓴다
 	 */
-	private static final String ETF_CACHE_KEY = "cache:etf_spark:v2";        // 응답 전체 (30분). 종목을 바꾸면 버전을 올려 배포 즉시 반영
+	private static final String ETF_CACHE_KEY = "cache:etf_spark:v3";        // 응답 전체 (30분). 종목을 바꾸면 버전을 올려 배포 즉시 반영
 	private static final String ETF_BACKUP_KEY = "cache:etf_spark:backup:v1"; // 마지막으로 다 받은 응답 (7일)
 	private static final String ETF_FAIL_KEY = "cache:etf_spark:fail";        // 일부라도 못 받으면 5분 동안 Yahoo 를 다시 부르지 않는다
 
@@ -698,6 +699,108 @@ public class MarketCapService {
 			commonUtil.setCache(ETF_CACHE_KEY, json, FAIL_COOLDOWN_SECONDS); // 받은 만큼은 5분 동안 그대로 준다
 			return result;
 		}
+	}
+
+	// ───────────────────────── 실시간 (마지막 거래일): 주요 ETF · 시가총액 ─────────────────────────
+
+	private static final String LIVE_KEY = "cache:live:v1:";     // + etf · 시가총액 탭 이름
+	private static final long LIVE_CLOSED_SECONDS = 5 * 60;      // 열린 장이 하나도 없을 때
+	private static final long LIVE_BACKUP_SECONDS = 60 * 60;     // 못 받을 때 보여줄 마지막 값. '실시간'이라 오래된 값은 주지 않는다
+
+	public Map<String, Object> getEtfLive() throws Exception {
+		return live("etf", ETF_SYMBOLS, "5m", 60);
+	}
+
+	/** 시가총액 탭. Yahoo 를 한 번에 100종목은 5번, S&P 500 은 25번 불러서 ETF(2번)보다 오래 캐시한다 */
+	@SuppressWarnings("unchecked")
+	public Map<String, Object> getMarketCapLive(String market) throws Exception {
+		Map<String, Object> cap = getMarketCap(market); // 종목 목록 (30분 캐시)
+		List<String> symbols = new ArrayList<>();
+		for (Map<String, Object> c : (List<Map<String, Object>>) cap.get("companies")) symbols.add((String) c.get("symbol"));
+		return live((String) cap.get("market"), symbols, "15m", symbols.size() > 200 ? 5 * 60 : 2 * 60);
+	}
+
+	/**
+	 * { live, updatedAt, sparks: { 티커: { points, pct, progress } } }. points: 전일 종가 = 100, pct: 전일 종가 대비 %,
+	 * progress: 정규장이 얼마나 지났나(0~1, 마감 뒤에는 1). 종목마다 자기 나라 장의 마지막 거래일이다.
+	 * 한 종목도 못 받으면 캐시 시간만큼 쉬면서 마지막 값(1시간 안)을 준다
+	 */
+	@SuppressWarnings("unchecked")
+	private Map<String, Object> live(String name, List<String> symbols, String interval, long liveSeconds) throws Exception {
+		String key = LIVE_KEY + name;
+		String cached = commonUtil.getCache(key);
+		if (cached != null) return mapper.readValue(cached, Map.class);
+		synchronized (commonUtil.lockFor(key)) {
+			cached = commonUtil.getCache(key);
+			if (cached != null) return mapper.readValue(cached, Map.class);
+			Map<String, Object> sparks = new java.util.concurrent.ConcurrentHashMap<>();
+			java.util.concurrent.atomic.AtomicBoolean open = new java.util.concurrent.atomic.AtomicBoolean();
+			java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(6);
+			try {
+				List<java.util.concurrent.Callable<Void>> jobs = new ArrayList<>();
+				for (int i = 0; i < symbols.size(); i += SPARK_BATCH) {
+					List<String> batch = symbols.subList(i, Math.min(i + SPARK_BATCH, symbols.size()));
+					jobs.add(() -> {
+						try {
+							String q = java.net.URLEncoder.encode(String.join(",", batch), "UTF-8");
+							JsonNode result = mapper.readTree(getText(String.format(SPARK_URL, q, "1d", interval), Collections.emptyMap(), 8000))
+									.path("spark").path("result");
+							for (JsonNode s : result) if (putLive(sparks, s.path("symbol").asText(), s.path("response").path(0))) open.set(true);
+						} catch (Exception e) {
+							log.warn("실시간을 못 받음 ({} {}~): {}", name, batch.get(0), e.getMessage());
+						}
+						return null;
+					});
+				}
+				pool.invokeAll(jobs, 30, java.util.concurrent.TimeUnit.SECONDS);
+			} finally {
+				pool.shutdownNow();
+			}
+			String backup = commonUtil.getCache(key + ":last");
+			if (sparks.isEmpty() && backup != null) {
+				commonUtil.setCache(key, backup, liveSeconds);
+				return mapper.readValue(backup, Map.class);
+			}
+			// Yahoo 에 원래 없는 종목이 있을 수 있어 90% 넘게 받으면 다 받은 것으로 본다
+			boolean complete = sparks.size() >= symbols.size() * 0.9;
+			if (backup != null) ((Map<String, Object>) mapper.readValue(backup, Map.class).get("sparks")).forEach(sparks::putIfAbsent);
+			Map<String, Object> result = new LinkedHashMap<>();
+			result.put("live", open.get());
+			result.put("updatedAt", Instant.now().toString());
+			result.put("sparks", new HashMap<>(sparks));
+			String json = mapper.writeValueAsString(result);
+			commonUtil.setCache(key, json, open.get() || !complete ? liveSeconds : Math.max(liveSeconds, LIVE_CLOSED_SECONDS));
+			if (complete) commonUtil.setCache(key + ":last", json, LIVE_BACKUP_SECONDS);
+			return result;
+		}
+	}
+
+	/** 한 종목을 sparks 에 넣고, 그 종목의 장이 지금 열려 있는지 돌려준다. 값이 없으면 넣지 않는다 */
+	private static boolean putLive(Map<String, Object> sparks, String symbol, JsonNode r) {
+		JsonNode meta = r.path("meta");
+		double prev = meta.path("previousClose").asDouble(meta.path("chartPreviousClose").asDouble(0));
+		double price = meta.path("regularMarketPrice").asDouble(0);
+		if (prev <= 0 || price <= 0) return false;
+		List<Double> points = new ArrayList<>();
+		for (JsonNode c : r.path("indicators").path("quote").path(0).path("close")) {
+			if (c.isNumber() && c.asDouble() > 0) points.add(Math.round(c.asDouble() / prev * 10000) / 100.0);
+		}
+		double last = Math.round(price / prev * 10000) / 100.0;
+		points.add(last); // 현재가 (마감 뒤에는 종가: 5분봉에는 마감 동시호가가 빠진다)
+
+		JsonNode regular = meta.path("currentTradingPeriod").path("regular");
+		long start = regular.path("start").asLong(0);
+		long end = regular.path("end").asLong(0);
+		long at = meta.path("regularMarketTime").asLong(0);
+		// 장 시작 전에는 다음 장 시간이 오기도 한다 → 마지막 체결이 그보다 앞이면 지난 거래일 전체
+		double progress = end <= start || at < start ? 1 : Math.max(0.02, Math.min(1, (at - start) / (double) (end - start)));
+		Map<String, Object> m = new LinkedHashMap<>();
+		m.put("points", points);
+		m.put("pct", Math.round((price / prev - 1) * 10000) / 100.0);
+		m.put("progress", Math.round(progress * 1000) / 1000.0);
+		sparks.put(symbol, m);
+		long now = Instant.now().getEpochSecond();
+		return now >= start && now < end + 45 * 60; // 야후는 한국 장 마감을 15:00 으로 주고 체결도 늦게 와서 넉넉히
 	}
 
 	// ───────────────────────── 주요 ETF 분배율 (네이버 증권) ─────────────────────────
@@ -803,6 +906,11 @@ public class MarketCapService {
 		return result;
 	}
 
+	// 짧은 기간은 움직임이 작아(파킹형 ETF 는 3개월에 0.7%) 유효숫자 4자리로는 뭉개진다 → 소수 둘째 자리까지
+	private static double sparkRatio(double v, String range) {
+		return "3mo".equals(range) ? Math.round(v * 100) / 100.0 : sig4(v);
+	}
+
 	private static double sig4(double v) {
 		if (v == 0) return 0;
 		double scale = Math.pow(10, 3 - Math.floor(Math.log10(Math.abs(v))));
@@ -867,10 +975,11 @@ public class MarketCapService {
 	private static final java.util.regex.Pattern NAVER_CHART_ROW =
 			java.util.regex.Pattern.compile("\\[\\s*\"(\\d{8})\"\\s*,\\s*[\\d.]+\\s*,\\s*[\\d.]+\\s*,\\s*[\\d.]+\\s*,\\s*([\\d.]+)");
 
-	/** Yahoo spark 와 같은 모양: range(1y · 10y) 동안 interval(1wk · 1mo) 종가, 첫 값 = 100 */
+	/** Yahoo spark 와 같은 모양: range(3mo · 1y · 10y) 동안 interval(1d · 1wk · 1mo) 종가, 첫 값 = 100 */
 	private List<Double> naverSpark(String code, String range, String interval) throws Exception {
 		java.time.LocalDate end = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Seoul"));
-		java.time.LocalDate start = end.minusYears(Integer.parseInt(range.replace("y", "")));
+		java.time.LocalDate start = range.endsWith("mo")
+				? end.minusMonths(Integer.parseInt(range.replace("mo", ""))) : end.minusYears(Integer.parseInt(range.replace("y", "")));
 		java.time.format.DateTimeFormatter f = java.time.format.DateTimeFormatter.BASIC_ISO_DATE;
 		String timeframe = "1mo".equals(interval) ? "month" : "1wk".equals(interval) ? "week" : "day";
 		String body = getText(String.format(NAVER_CHART_URL, code, start.format(f), end.format(f), timeframe), Collections.emptyMap(), 8000);
@@ -881,7 +990,7 @@ public class MarketCapService {
 			double c = Double.parseDouble(m.group(2));
 			if (c <= 0) continue;
 			if (first == null) first = c;
-			points.add(sig4(c / first * 100));
+			points.add(sparkRatio(c / first * 100, range));
 		}
 		return points;
 	}
@@ -905,7 +1014,7 @@ public class MarketCapService {
 					for (JsonNode c : s.path("response").path(0).path("indicators").path("quote").path(0).path("close")) {
 						if (!c.isNumber() || c.asDouble() <= 0) continue;
 						if (first == null) first = c.asDouble();
-						points.add(sig4(c.asDouble() / first * 100));
+						points.add(sparkRatio(c.asDouble() / first * 100, range));
 					}
 					if (points.size() >= 2) {
 						((Map<String, Object>) r.get("spark")).put(key, points);

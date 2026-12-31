@@ -3,6 +3,7 @@ package com.web.controller;
 import com.web.common.CommonResponse;
 import com.web.service.MarketCapService;
 import com.web.service.MarketService;
+import com.web.service.MarketVideoService;
 import io.swagger.annotations.Api;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,6 +24,9 @@ public class MarketRestController {
 
 	@Autowired
 	private MarketCapService marketCapService;
+
+	@Autowired
+	private MarketVideoService marketVideoService;
 
 	// VIX · CNN 공포탐욕지수 · 나스닥 MDD (프론트 /market-sentiment 페이지)
 	@GetMapping("/sentiment")
@@ -56,11 +60,27 @@ public class MarketRestController {
 		return ResponseEntity.ok(response);
 	}
 
+	// 시가총액 탭 실시간 등락 (마지막 거래일 15분봉, 전일 종가 대비)
+	@GetMapping("/marketcap/live")
+	public ResponseEntity<?> marketCapLive(@RequestParam(defaultValue = "world") String market) throws Exception {
+		CommonResponse response = new CommonResponse();
+		response.setResult(marketCapService.getMarketCapLive(market));
+		return ResponseEntity.ok(response);
+	}
+
 	// 주요 ETF 등락 미니 차트 (프론트 /market/etf 페이지)
 	@GetMapping("/etf/spark")
 	public ResponseEntity<?> etfSpark() throws Exception {
 		CommonResponse response = new CommonResponse();
 		response.setResult(marketCapService.getEtfSparks());
+		return ResponseEntity.ok(response);
+	}
+
+	// 주요 ETF 실시간 등락 (마지막 거래일 5분봉, 전일 종가 대비)
+	@GetMapping("/etf/live")
+	public ResponseEntity<?> etfLive() throws Exception {
+		CommonResponse response = new CommonResponse();
+		response.setResult(marketCapService.getEtfLive());
 		return ResponseEntity.ok(response);
 	}
 
@@ -77,6 +97,16 @@ public class MarketRestController {
 	public ResponseEntity<?> vix() {
 		CommonResponse response = new CommonResponse();
 		response.setResult(marketService.getVixIndex());
+		return ResponseEntity.ok(response);
+	}
+
+	// ───────────────────────── 투자 마인드 추천 영상 (관리자가 추가 · 삭제) ─────────────────────────
+
+	// 보이는 영상 목록, 넣은 순 (누구나)
+	@GetMapping("/videos")
+	public ResponseEntity<?> videos() {
+		CommonResponse response = new CommonResponse();
+		response.setResult(marketVideoService.listVideos());
 		return ResponseEntity.ok(response);
 	}
 }

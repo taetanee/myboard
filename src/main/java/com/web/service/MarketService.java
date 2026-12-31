@@ -805,7 +805,7 @@ public class MarketService {
 
 	// ───────────────────────── 오늘 하루 (1일 차트): S&P 500 · 나스닥 ─────────────────────────
 
-	private static final String INTRADAY_CACHE_KEY = "cache:market_intraday:v2";
+	private static final String INTRADAY_CACHE_KEY = "cache:market_intraday:v3";
 	private static final String INTRADAY_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=5d&interval=5m";
 	private static final int SESSION_MINUTES = 390; // 미국 정규장 9:30~16:00 (6시간 30분)
 
@@ -814,81 +814,109 @@ public class MarketService {
 			{ "snp", "S&P 500", "^GSPC", "America/New_York", "09:30", "ES=F", "S&P 500" },
 			{ "nasdaq", "나스닥", "^IXIC", "America/New_York", "09:30", "NQ=F", "나스닥" },
 	};
-	// 선물: 야후는 뉴욕 시각 0시~24시를 하루로 묶고, previousClose 가 그 전날 마지막 값이다
-	private static final String FUTURES_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=5m";
-	private static final long FUTURES_LIVE_SECONDS = 30 * 60; // 야후 선물은 10분쯤 늦다. 마지막 체결이 이보다 오래되면 쉬는 중(17~18시 휴장 · 주말)
+	// 선물: 5일치 5분봉에서 x축 구간(뉴욕 20:00 ~ 다음 날 9:30)과 그 앞 정규장 종가 자리만 쓴다
+	private static final String FUTURES_URL = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=5d&interval=5m";
+	private static final long FUTURES_LIVE_SECONDS = 30 * 60; // 야후 선물은 10분쯤 늦다. 마지막 체결이 이보다 오래되면 쉬는 중(휴일 등)
+
+	// 미국 장 구간 (뉴욕 시각). 한국 시각은 서머타임에 따라 한 시간씩 옮겨 간다
+	private static final LocalTime DAY_START = LocalTime.of(20, 0);   // 데이마켓 20:00 ~ 4:00
+	private static final LocalTime PRE_START = LocalTime.of(4, 0);    // 프리마켓 4:00 ~ 9:30
+	private static final LocalTime REG_START = LocalTime.of(9, 30);   // 정규장 9:30 ~ 16:00
+	private static final LocalTime AFTER_START = LocalTime.of(16, 0); // 애프터마켓 16:00 ~ 20:00
+	private static final String DAY = "데이마켓", PRE = "프리마켓", REGULAR = "정규장", AFTER = "애프터마켓", HOLIDAY = "휴장(공휴일)";
 
 	/**
-	 * 정규장이 열려 있으면 지수 5분봉, 닫혀 있으면(장 전 · 장 후 · 휴일) 선물(ES=F · NQ=F) 5분봉을 전일 대비 % 로.
-	 * points: [시작 시각(open)부터 지난 분, 전일 대비 %]. source: index | futures.
-	 * 지수든 선물이든 지금 움직이는 게 있으면 1분, 없으면 10분 캐시
+	 * S&P 500 · 나스닥 1일 차트. points: [x축 시작(open)부터 지난 분, %]. source: index | futures. x축은 화면에서 한국 시각으로 그린다:
+	 * - 데이마켓 · 프리마켓: 데이마켓 시작(뉴욕 20:00) ~ 프리마켓 끝(다음 날 9:30). 선물(ES=F · NQ=F), 바로 앞 정규장 마감(16:00) 대비 %
+	 * - 정규장 · 애프터마켓 · 주말 · 휴일: 정규장 시작(9:30) ~ 끝(16:00). 지수 마지막 거래일, 전일 종가 대비 %
+	 * 지금 움직이는 게 있으면 1분, 없으면 10분 캐시. 구간이 바뀌는 시각을 넘겨 캐시하지 않는다
 	 */
 	public Map<String, Object> getIntraday() throws Exception {
-		return loadGuarded(INTRADAY_CACHE_KEY, hit -> true, this::buildIntraday,
-				result -> Boolean.TRUE.equals(result.get("live")) ? 60 : CACHE_SECONDS);
+		return loadGuarded(INTRADAY_CACHE_KEY, hit -> true, this::buildIntraday, MarketService::intradayTtl);
+	}
+
+	private static long intradayTtl(Map<String, Object> result) {
+		long ttl = Boolean.TRUE.equals(result.get("live")) ? 60 : CACHE_SECONDS;
+		// 정규장이 열린 지 30분 안인데 야후가 아직 오늘 봉을 안 줬으면(휴장처럼 보임) 1분 뒤 다시
+		if (HOLIDAY.equals(result.get("session")) && sessionDateIfOpen().isPresent() && minutesSinceOpen() < 30) ttl = STALE_RETRY_SECONDS;
+		return Math.max(5, Math.min(ttl, secondsToNextEdge(ZonedDateTime.now(NEW_YORK)) + 2));
+	}
+
+	// 다음 구간 경계(뉴욕 4:00 · 9:30 · 16:00 · 20:00)까지 초
+	static long secondsToNextEdge(ZonedDateTime ny) {
+		long best = Long.MAX_VALUE;
+		for (int d = 0; d <= 1; d++) {
+			for (LocalTime t : new LocalTime[]{ PRE_START, REG_START, AFTER_START, DAY_START }) {
+				ZonedDateTime edge = ZonedDateTime.of(ny.toLocalDate().plusDays(d), t, NEW_YORK);
+				if (edge.isAfter(ny)) best = Math.min(best, ChronoUnit.SECONDS.between(ny, edge));
+			}
+		}
+		return best;
+	}
+
+	/**
+	 * 시계로 본 지금 구간 (뉴욕 시각). 데이마켓은 일 20:00 에 처음 열리고(한국 월요일 낮) 금 4:00 에 마지막으로 닫힌다.
+	 * 금 20:00 ~ 일 20:00 은 주말 휴장 (재개 = 일 20:00 뉴욕 = 한국 월 10:00, 서머타임이면 09:00)
+	 */
+	static String sessionAt(ZonedDateTime ny) {
+		DayOfWeek dow = ny.getDayOfWeek();
+		LocalTime t = ny.toLocalTime();
+		boolean weekend = dow == DayOfWeek.SATURDAY
+				|| (dow == DayOfWeek.SUNDAY && t.isBefore(DAY_START))
+				|| (dow == DayOfWeek.FRIDAY && !t.isBefore(DAY_START));
+		if (weekend) {
+			ZonedDateTime reopen = ny.toLocalDate().with(java.time.temporal.TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY))
+					.atTime(DAY_START).atZone(NEW_YORK).withZoneSameInstant(ZoneId.of("Asia/Seoul"));
+			return String.format("주말 휴장 (한국시간 %02d:%02d 재개)", reopen.getHour(), reopen.getMinute());
+		}
+		if (!t.isBefore(DAY_START) || t.isBefore(PRE_START)) return DAY;
+		if (t.isBefore(REG_START)) return PRE;
+		if (t.isBefore(AFTER_START)) return REGULAR;
+		return AFTER;
 	}
 
 	private Map<String, Object> buildIntraday() throws Exception {
-		// 정규장 시간(평일 9:30~16:15 뉴욕)이 아니면 지수는 어차피 멈춰 있다: 선물부터 받아 야후 호출을 절반으로 줄인다.
-		// 선물이 움직이면 그걸로 끝, 멈췄거나 못 받으면 아래 원래 흐름(지수 → 선물)으로
-		List<Map<String, Object>> prefetched = null; // 장 밖에서 먼저 받은 선물 (멈춰 있어도 아래에서 다시 받지 않게)
-		if (!sessionDateIfOpen().isPresent()) {
+		ZonedDateTime ny = ZonedDateTime.now(NEW_YORK);
+		String session = sessionAt(ny);
+		if (DAY.equals(session) || PRE.equals(session)) {
+			// 4:00 전(데이마켓 뒤쪽 · 프리마켓)이면 어제 20:00 부터, 20:00 뒤면 오늘 20:00 부터
+			LocalDate startDay = ny.toLocalTime().isBefore(DAY_START) ? ny.toLocalDate().minusDays(1) : ny.toLocalDate();
+			Instant start = ZonedDateTime.of(startDay, DAY_START, NEW_YORK).toInstant();
+			Instant end = ZonedDateTime.of(startDay.plusDays(1), REG_START, NEW_YORK).toInstant();
+			Instant base = ZonedDateTime.of(startDay, AFTER_START, NEW_YORK).toInstant(); // 바로 앞 정규장 마감
 			try {
 				List<Map<String, Object>> futures = new ArrayList<>();
-				boolean futuresLive = false;
+				boolean live = false;
 				for (String[] ix : INTRADAY_INDEXES) {
-					Map<String, Object> m = fetchFutures(ix);
+					Map<String, Object> m = fetchFutures(ix, start, end, base);
 					futures.add(m);
-					futuresLive |= Boolean.TRUE.equals(m.get("live"));
+					live |= Boolean.TRUE.equals(m.get("live"));
 				}
-				if (futuresLive) {
-					Map<String, Object> result = new LinkedHashMap<>();
-					result.put("indexes", futures);
-					result.put("live", true);
-					result.put("source", "futures");
-					result.put("session", sessionName("futures", true));
-					result.put("updatedAt", Instant.now().toString());
-					return result;
-				}
-				prefetched = futures;
+				return intradayResult(futures, live, "futures", live ? session : HOLIDAY); // 선물도 멈췄으면 미국 휴일
 			} catch (Exception e) {
-				log.warn("[market] 장 밖 선물 1일 데이터를 못 받아 지수부터 다시 봄: {}", e.getMessage());
+				log.warn("[market] 선물 1일 데이터를 못 받아 지수 마지막 거래일로 보여줌: {}", e.getMessage());
 			}
 		}
 		List<Map<String, Object>> indexes = new ArrayList<>();
-		boolean anyLive = false;
+		boolean live = false;
 		for (String[] ix : INTRADAY_INDEXES) {
 			Map<String, Object> m = fetchIntraday(ix);
 			indexes.add(m);
-			anyLive |= Boolean.TRUE.equals(m.get("live"));
+			live |= Boolean.TRUE.equals(m.get("live"));
 		}
-		// 정규장이 닫혀 있으면 선물로 바꾼다. 선물을 못 받으면 지수 마지막 거래일을 그대로 둔다
-		String source = "index";
-		if (!anyLive) {
-			try {
-				List<Map<String, Object>> futures = new ArrayList<>();
-				boolean futuresLive = false;
-				if (prefetched != null) {
-					futures = prefetched;
-				} else {
-					for (String[] ix : INTRADAY_INDEXES) {
-						Map<String, Object> m = fetchFutures(ix);
-						futures.add(m);
-						futuresLive |= Boolean.TRUE.equals(m.get("live"));
-					}
-				}
-				indexes = futures;
-				anyLive = futuresLive;
-				source = "futures";
-			} catch (Exception e) {
-				log.warn("[market] 선물 1일 데이터를 못 받아 지수로 보여줌: {}", e.getMessage());
-			}
+		// 평일 정규장 · 애프터마켓 시간인데 오늘 지수가 없으면 미국 휴일
+		if ((REGULAR.equals(session) || AFTER.equals(session)) && !ny.toLocalDate().toString().equals(indexes.get(0).get("date"))) {
+			session = HOLIDAY;
 		}
+		return intradayResult(indexes, live, "index", session);
+	}
+
+	private static Map<String, Object> intradayResult(List<Map<String, Object>> indexes, boolean live, String source, String session) {
 		Map<String, Object> result = new LinkedHashMap<>();
 		result.put("indexes", indexes);
-		result.put("live", anyLive);
+		result.put("live", live);
 		result.put("source", source);
-		result.put("session", sessionName(source, anyLive));
+		result.put("session", session);
 		result.put("updatedAt", Instant.now().toString());
 		return result;
 	}
@@ -958,42 +986,10 @@ public class MarketService {
 	}
 
 	/**
-	 * 지금 미국 장 구간 (뉴욕 시각): 프리마켓 4:00~9:30 · 정규장 9:30~16:00 · 애프터마켓 16:00~20:00 · 데이마켓 20:00~4:00.
-	 * 정규장 · 선물이 모두 멈춰 있으면 왜 멈췄는지에 따라 closedName.
+	 * 선물 5분봉 중 start ~ end 를 base(바로 앞 정규장 마감) 직전 값 대비 % 로. 형식은 fetchIntraday 와 같다 (open = start).
+	 * 0분 자리에는 start 직전 값을 둬서 선이 x축 시작부터 그려진다
 	 */
-	private static String sessionName(String source, boolean live) {
-		if (!live) return closedName(ZonedDateTime.now(NEW_YORK));
-		if ("index".equals(source)) return "정규장";
-		LocalTime t = LocalTime.now(NEW_YORK);
-		if (t.isBefore(LocalTime.of(4, 0)) || !t.isBefore(LocalTime.of(20, 0))) return "데이마켓";
-		if (t.isBefore(LocalTime.of(9, 30))) return "프리마켓";
-		if (!t.isBefore(LocalTime.of(16, 0))) return "애프터마켓";
-		return "휴장(공휴일)"; // 평일 정규장 시간인데 지수가 안 움직임 = 미국 휴일 (선물만 거래 중)
-	}
-
-	/**
-	 * 지수 · 선물이 모두 멈춘 이유 (뉴욕 시각). 선물은 일 18:00 ~ 금 17:00, 평일 17:00~18:00 은 매일 쉬는 시간.
-	 * - 금 17:00 ~ 일 18:00: 주말 휴장 (한국시간 08:00 재개). 재개 = 일 18:00 뉴욕 = 한국 월 08:00 (서머타임이면 07:00)
-	 * - 평일 16:00 ~ 18:00: 장마감
-	 * - 그 밖의 평일: 휴장(공휴일)
-	 */
-	static String closedName(ZonedDateTime ny) {
-		DayOfWeek dow = ny.getDayOfWeek();
-		LocalTime t = ny.toLocalTime();
-		boolean weekend = dow == DayOfWeek.SATURDAY
-				|| (dow == DayOfWeek.SUNDAY && t.isBefore(LocalTime.of(18, 0)))
-				|| (dow == DayOfWeek.FRIDAY && !t.isBefore(LocalTime.of(17, 0)));
-		if (weekend) {
-			ZonedDateTime reopen = ny.toLocalDate().with(java.time.temporal.TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY))
-					.atTime(18, 0).atZone(NEW_YORK).withZoneSameInstant(ZoneId.of("Asia/Seoul"));
-			return String.format("주말 휴장 (한국시간 %02d:%02d 재개)", reopen.getHour(), reopen.getMinute());
-		}
-		if (!t.isBefore(LocalTime.of(16, 0)) && t.isBefore(LocalTime.of(18, 0))) return "장마감";
-		return "휴장(공휴일)";
-	}
-
-	/** 선물 오늘(뉴욕 0시~24시) 5분봉을 전날 마지막 값 대비 % 로. 형식은 fetchIntraday 와 같다 */
-	private Map<String, Object> fetchFutures(String[] ix) throws Exception {
+	private Map<String, Object> fetchFutures(String[] ix, Instant start, Instant end, Instant base) throws Exception {
 		Map<String, String> headers = new HashMap<>();
 		headers.put("User-Agent", "Mozilla/5.0");
 		JsonNode r = getJson(String.format(FUTURES_URL, ix[5].replace("=", "%3D")), headers, 8000)
@@ -1001,37 +997,39 @@ public class MarketService {
 		JsonNode ts = r.path("timestamp");
 		JsonNode closes = r.path("indicators").path("quote").path(0).path("close");
 		JsonNode meta = r.path("meta");
-		JsonNode period = meta.path("currentTradingPeriod").path("regular");
-		if (ts.size() == 0 || !period.path("start").isNumber()) throw new Exception(ix[5] + " 1일 데이터 없음");
-		if (!meta.path("previousClose").isNumber() || meta.get("previousClose").asDouble() == 0) throw new Exception(ix[5] + " 전일 값 없음");
+		if (ts.size() == 0) throw new Exception(ix[5] + " 1일 데이터 없음");
 
-		long open = period.get("start").asLong();
-		int minutes = (int) Math.max(1, Math.round((period.path("end").asLong(open + 86400) - open) / 60.0));
-		double prev = meta.get("previousClose").asDouble();
-
-		List<Object[]> points = new ArrayList<>();
-		long lastMinute = -1;
-		double price = 0;
+		long s = start.getEpochSecond();
+		long e = end.getEpochSecond();
+		long b = base.getEpochSecond();
+		int minutes = (int) ((e - s) / 60);
+		Double prev = null;   // 정규장 마감 직전 값 (기준)
+		Double before = null; // x축 시작 직전 값
+		List<Object[]> raw = new ArrayList<>(); // [분, 값]
 		for (int i = 0; i < ts.size(); i++) {
 			if (closes.path(i).isNull() || closes.path(i).isMissingNode()) continue;
-			long minute = (ts.get(i).asLong() - open) / 60;
-			if (minute < 0 || minute > minutes) continue;
-			price = closes.get(i).asDouble();
-			points.add(new Object[]{ minute, Math.round((price / prev - 1) * 10000) / 100.0 });
-			lastMinute = minute;
+			long t = ts.get(i).asLong();
+			double v = closes.get(i).asDouble();
+			if (t < b) prev = v;
+			if (t < s) { before = v; continue; }
+			if (t > e) continue;
+			raw.add(new Object[]{ (t - s) / 60, v });
 		}
 		// 마지막 봉보다 늦은 현재가가 있으면 한 점 더
 		long priceTime = meta.path("regularMarketTime").asLong(0);
-		if (meta.path("regularMarketPrice").isNumber() && priceTime > 0) {
-			long minute = (priceTime - open) / 60;
-			if (minute >= 0 && minute <= minutes) {
-				price = meta.get("regularMarketPrice").asDouble();
-				if (minute > lastMinute) points.add(new Object[]{ minute, Math.round((price / prev - 1) * 10000) / 100.0 });
-				else if (!points.isEmpty()) points.get(points.size() - 1)[1] = Math.round((price / prev - 1) * 10000) / 100.0;
-			}
+		if (meta.path("regularMarketPrice").isNumber() && priceTime >= s && priceTime <= e) {
+			double p = meta.get("regularMarketPrice").asDouble();
+			long minute = (priceTime - s) / 60;
+			if (raw.isEmpty() || minute > (long) raw.get(raw.size() - 1)[0]) raw.add(new Object[]{ minute, p });
+			else raw.get(raw.size() - 1)[1] = p;
 		}
-		if (points.isEmpty()) throw new Exception(ix[5] + " 1일 데이터 없음");
+		if (before != null && (raw.isEmpty() || (long) raw.get(0)[0] > 0)) raw.add(0, new Object[]{ 0L, before });
+		if (raw.isEmpty()) throw new Exception(ix[5] + " 1일 데이터 없음");
+		if (prev == null || prev == 0) throw new Exception(ix[5] + " 정규장 마감 값 없음");
 
+		List<Object[]> points = new ArrayList<>();
+		for (Object[] p : raw) points.add(new Object[]{ p[0], Math.round(((double) p[1] / prev - 1) * 10000) / 100.0 });
+		double price = (double) raw.get(raw.size() - 1)[1];
 		long now = Instant.now().getEpochSecond();
 		boolean live = priceTime > 0 && now - priceTime < FUTURES_LIVE_SECONDS;
 
@@ -1040,9 +1038,9 @@ public class MarketService {
 		m.put("name", ix[6]);
 		m.put("source", "futures");
 		m.put("symbol", ix[5]);
-		m.put("date", Instant.ofEpochSecond(open).atZone(ZoneId.of(ix[3])).toLocalDate().toString());
-		m.put("open", open);
-		m.put("minutes", minutes);
+		m.put("date", start.atZone(ZoneId.of(ix[3])).toLocalDate().toString());
+		m.put("open", s);           // x축 시작 (초)
+		m.put("minutes", minutes);  // x축 길이 (분)
 		m.put("live", live);
 		m.put("prevClose", prev);
 		m.put("price", price);
