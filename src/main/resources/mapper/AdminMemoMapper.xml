@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.web.mapper.AdminMemoMapper">
+
+    <select id="listMemos" resultType="java.util.LinkedHashMap">
+        SELECT idx, content, DATE_FORMAT(c_date, '%Y-%m-%d %H:%i') AS date
+          FROM admin_memo
+         WHERE del_yn = 'N'
+         ORDER BY idx DESC
+    </select>
+
+    <insert id="insertMemo">
+        INSERT INTO admin_memo (content) VALUES (#{content})
+    </insert>
+
+    <update id="updateMemo">
+        UPDATE admin_memo SET content = #{content} WHERE idx = #{idx} AND del_yn = 'N'
+    </update>
+
+    <update id="deleteMemo">
+        UPDATE admin_memo SET del_yn = 'Y' WHERE idx = #{idx}
+    </update>
+</mapper>
